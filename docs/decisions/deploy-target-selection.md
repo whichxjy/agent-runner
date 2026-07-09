@@ -1,0 +1,85 @@
+# Deploy Target Selection
+
+Status: **accepted** (2026-07)
+
+This document records the evaluation of deployment targets for the `POST /deployments` API (the "one-click deploy" feature), and the rationale for the chosen implementations. See [requirements.md](../requirements.md) §5 for what a deploy adapter must support.
+
+## Context
+
+After an agent run completes and its runtime is destroyed, the control plane persists the run's artifacts to the local filesystem. The `POST /deployments` API allows a user or an upstream agent to publish these persisted artifacts to a publicly reachable URL without manual steps. 
+
+Because the runtime is already destroyed, deployments **read exclusively from persisted artifacts**. The deployment layer is abstracted behind a `DeployAdapter` interface, allowing multiple deployment backends to be plugged in.
+
+## Decision criteria
+
+In priority order:
+
+1. **Local completeness.** The system must be able to run end-to-end locally without any cloud credentials, meaning a local deployment mechanism is mandatory.
+2. **API-driven.** The target must support deployment via a REST API or a Node-callable SDK. Manual CLI steps (e.g., running `fly deploy` from a terminal) are unacceptable for an automated control plane.
+3. **Artifact-based deployment.** The target must be able to accept static files or pre-built assets, since the source is a directory of persisted artifacts, not a live Git repository or a running container.
+4. **Low evaluation friction.** Free tier, no credit card required, and fast deployment times.
+5. **TypeScript-first SDK**, matching the project stack.
+
+## Candidates
+
+The table below summarises how each candidate fares against the decision criteria.
+
+| Deploy Target | Criterion 1: Local completeness | Criterion 2: API-driven | Criterion 3: Artifact-based | Criterion 4: No credit card / free tier | Verdict |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Local Deploy Adapter** | ✅ Yes | ✅ Native (in-process) | ✅ Native | ✅ Free | **Selected (Mandatory)** |
+| **Cloudflare Workers / Pages** | ❌ No | ✅ REST API / Wrangler | ✅ Native (Pages) | ✅ Free | **Selected (Cloud path)** |
+| **Static Artifact Preview (S3/R2)** | ❌ No | ✅ REST API (S3 API) | ✅ Native | ✅ Free | **Viable alternate** |
+| **Fly.io Machines** | ❌ No | ✅ REST API | ⚠️ Requires Docker image | ❌ Credit card required | **Deferred** |
+| **Modal App** | ❌ No | ⚠️ Python-first SDK | ⚠️ Requires Modal App | ✅ Free | **Deferred** |
+
+### Local Deploy Adapter — **selected (mandatory)**
+
+As mandated by §5 of the requirements, a local deploy adapter is required to guarantee the full flow works without any external deployment account.
+
+- **How it works:** The control plane exposes a dedicated static file route (e.g., `GET /preview/:deploymentId/*`). When a deployment is requested, the adapter simply generates a unique `deploymentId`, maps it to the run's artifact directory, and returns the local URL (e.g., `http://localhost:3000/preview/<id>/index.html`).
+- **Pros:** Zero external dependencies, instantaneous "deployment", perfect for testing and the credential-free demo path.
+- **Cons:** URLs are only reachable from the machine running the control plane (unless exposed via a tunnel like ngrok).
+
+### Cloudflare Workers / Pages — **selected (cloud path)**
+
+For the first real remote deployment target, Cloudflare Pages (or Workers Site) is the ideal choice for publishing static artifacts.
+
+- **How it works:** The adapter zips the artifact directory and uploads it via the Cloudflare API (`POST /accounts/:id/pages/projects/:name/deployments`). Cloudflare provisions a public HTTPS URL (e.g., `https://<hash>.project.pages.dev`).
+- **Pros:** Pure API-driven, native support for static assets, extremely generous free tier, no credit card required, and blazing fast global CDN.
+- **Cons:** Requires a Cloudflare API token configured in the control plane's environment.
+
+### Static Artifact Preview (S3/R2) — viable alternate
+
+Deploying to an S3-compatible object storage bucket (like AWS S3 or Cloudflare R2) configured for static website hosting.
+
+- **How it works:** The adapter uses the standard AWS SDK (`@aws-sdk/client-s3`) to upload artifacts to a public bucket, prefixing object keys with the `deploymentId`.
+- **Pros:** Extremely simple API, ubiquitous standard, infinitely scalable.
+- **Cons:** Requires setting up bucket policies and static hosting configuration beforehand, which adds operational friction compared to Cloudflare Pages' zero-config deployments.
+
+### Fly.io Machines — deferred
+
+While Fly.io is a candidate for the *Runtime Provider*, it is less suited as an automated *Deploy Target* for static artifacts.
+
+- **How it works:** Deploying artifacts to Fly.io typically requires wrapping them in a Docker image (e.g., an Nginx container serving the files) and pushing it to the Fly registry, then creating a Machine.
+- **Pros:** Full VM control if the artifacts include a dynamic backend (e.g., a Node.js server generated by the agent).
+- **Cons:** Requires a credit card. Packaging static artifacts into a Docker image dynamically adds significant complexity to the adapter.
+
+### Modal App — deferred
+
+Similar to Fly.io, Modal is designed for executing compute workloads rather than hosting static deployments.
+
+- **How it works:** Deploying a Modal App (`modal deploy`) requires defining a Modal Function or ASGI/WSGI app.
+- **Pros:** Good for deploying AI models or Python backends.
+- **Cons:** The deployment flow is heavily tied to the Modal CLI and Python ecosystem. Dynamically generating a Modal App definition from static artifacts in a Node.js control plane is highly unnatural.
+
+## Decision
+
+- **Local deploy adapter**: Implemented as the default for tests and the demo path, satisfying the local completeness requirement.
+- **Cloudflare Pages adapter**: Implemented as the real remote deploy target, demonstrating how a cloud deployment backend plugs into the interface.
+- **Fly.io / Modal**: Deferred. The architecture supports them, but they are better suited for dynamic workloads rather than the static artifact deployment focus of v1.
+
+## Consequences
+
+- The `DeployAdapter` interface is kept simple: it takes a local directory path (the artifacts) and returns a public URL.
+- The separation of concerns is maintained: Runtime Providers handle *execution* (where the agent runs), while Deploy Adapters handle *publication* (where the artifacts go). The two can be mixed and matched freely (e.g., run in Daytona, deploy to Cloudflare).
+- The "URL as capability" security model (§5) is natively supported by Cloudflare Pages' unique deployment hashes and the Local adapter's unguessable `deploymentId`s.

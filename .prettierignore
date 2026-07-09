@@ -1,0 +1,12 @@
+dist
+node_modules
+data
+pnpm-lock.yaml
+
+# drizzle-kit generated migrations + metadata; formatting them just causes
+# churn on the next `drizzle-kit generate`.
+drizzle
+
+# Documentation is hand-authored (tables, alignment); keep Prettier out of it.
+docs
+*.md

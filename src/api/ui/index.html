@@ -1,0 +1,2077 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Runner</title>
+    <style>
+      /* Design tokens — docs/design/ui.md §2 */
+      :root {
+        --canvas: #121212;
+        --surface-1: #1a1a1a;
+        --surface-2: #282828;
+        --surface-3: #333333;
+        --border: #3e3e3e;
+        --ink: #ffffff;
+        --ink-muted: #a7a7a7;
+        --accent: #1db954;
+        --accent-hover: #1ed760;
+        --on-accent: #000000;
+        --error: #f15e6c;
+        --warn: #d4af37;
+        --font-ui: Circular, CircularSp, "Helvetica Neue", Arial, sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--canvas);
+        color: var(--ink);
+        font-family: var(--font-ui);
+        font-size: 14px;
+        line-height: 1.6;
+        letter-spacing: -0.01em;
+      }
+      :focus-visible {
+        outline: 2px solid var(--ink);
+        outline-offset: 1px;
+      }
+      a {
+        color: var(--ink);
+      }
+
+      /* ── Layout: sidebar / main / bottom active-run bar ───────── */
+      #app {
+        display: grid;
+        grid-template-columns: 240px 1fr;
+        grid-template-rows: 1fr auto;
+        height: 100vh;
+      }
+      #sidebar {
+        grid-row: 1 / 3;
+        background: var(--surface-1);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        padding: 16px 12px;
+        gap: 4px;
+      }
+      #main {
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+      #active-bar {
+        grid-column: 2;
+        height: 64px;
+        background: var(--surface-1);
+        border-top: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding: 0 20px;
+        cursor: pointer;
+      }
+      #active-bar.hidden {
+        display: none;
+      }
+
+      .brand {
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        padding: 4px 12px 16px;
+      }
+      .brand .dot {
+        color: var(--accent);
+      }
+      .nav-btn {
+        display: block;
+        width: 100%;
+        text-align: left;
+        background: none;
+        border: 0;
+        color: var(--ink-muted);
+        font: inherit;
+        font-weight: 700;
+        padding: 8px 12px;
+        border-radius: 8px;
+        cursor: pointer;
+      }
+      .nav-btn:hover {
+        color: var(--ink);
+      }
+      .nav-btn.active {
+        color: var(--ink);
+        background: var(--surface-2);
+      }
+      #owner-box {
+        margin-top: auto;
+        padding: 12px;
+        border-top: 1px solid var(--border);
+      }
+      #owner-box label {
+        display: block;
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--ink);
+        margin-bottom: 6px;
+      }
+      #owner-box .owner-hint {
+        font-size: 11px;
+        line-height: 1.5;
+        color: var(--ink-muted);
+        margin-top: 6px;
+      }
+      #owner-box .owner-hint code {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        color: var(--ink);
+      }
+
+      /* ── Views ────────────────────────────────────────────────── */
+      .view {
+        flex: 1;
+        overflow: hidden;
+        display: none;
+      }
+      .view.active {
+        display: flex;
+      }
+      #view-runs {
+        gap: 0;
+      }
+      #runs-pane {
+        width: 380px;
+        min-width: 300px;
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      #detail-pane {
+        flex: 1;
+        overflow-y: auto;
+        padding: 24px 28px 32px;
+      }
+      .pane-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 20px 16px 12px;
+      }
+      .pane-header h1 {
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        margin: 0;
+      }
+      #run-list {
+        overflow-y: auto;
+        flex: 1;
+      }
+      .stacked-view {
+        flex-direction: column;
+        overflow-y: auto;
+        padding: 24px 28px;
+      }
+      .stacked-view h1 {
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        margin: 0 0 16px;
+      }
+
+      /* ── Run row (track-row adaptation, ui.md §5) ─────────────── */
+      .run-row {
+        display: grid;
+        grid-template-columns: 92px 1fr auto;
+        align-items: center;
+        gap: 10px;
+        height: 48px;
+        padding: 0 16px;
+        cursor: pointer;
+        border: 0;
+        width: 100%;
+        background: none;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+      }
+      .run-row:hover {
+        background: var(--surface-2);
+      }
+      .run-row.selected {
+        background: var(--surface-2);
+      }
+      .run-row .id {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .run-row .sub,
+      .run-row .when {
+        font-size: 12px;
+        color: var(--ink-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .empty {
+        color: var(--ink-muted);
+        padding: 24px 16px;
+        font-size: 13px;
+      }
+
+      /* ── Status badges (ui.md §2.1) ───────────────────────────── */
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        padding: 1px 8px;
+        border-radius: 9999px;
+        border: 1px solid transparent;
+        white-space: nowrap;
+      }
+      .badge.queued,
+      .badge.pending {
+        color: var(--ink-muted);
+        border-color: var(--ink-muted);
+      }
+      .badge.provisioning,
+      .badge.deploying {
+        color: var(--warn);
+        border-color: var(--warn);
+      }
+      .badge.running {
+        color: var(--on-accent);
+        background: var(--accent);
+        font-weight: 700;
+      }
+      .badge.succeeded {
+        color: var(--accent);
+        border-color: var(--accent);
+      }
+      .badge.failed {
+        color: var(--canvas);
+        background: var(--error);
+        font-weight: 700;
+      }
+      .badge.cancelled {
+        color: var(--ink-muted);
+        background: var(--surface-3);
+      }
+      .badge.timed_out {
+        color: var(--canvas);
+        background: var(--warn);
+        font-weight: 700;
+      }
+      /* Post-terminal collection still settling: shown next to the status
+         badge so a succeeded run isn't mistaken for "done but empty". */
+      .badge.collecting {
+        color: var(--warn);
+        border-color: var(--warn);
+      }
+      .badge.collecting .live-dot {
+        background: var(--warn);
+      }
+      /* Same message inside the Artifacts section, as a visible notice box
+         rather than muted empty-state text. */
+      .collecting-note {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        color: var(--warn);
+        border: 1px dashed var(--warn);
+        border-radius: 8px;
+        padding: 12px 14px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+      .collecting-note .live-dot {
+        background: var(--warn);
+        flex: none;
+      }
+
+      /* Equalizer — the only looping animation (ui.md §6). */
+      .eq {
+        display: inline-flex;
+        align-items: flex-end;
+        gap: 2px;
+        height: 12px;
+        width: 14px;
+      }
+      .eq span {
+        width: 3px;
+        background: var(--accent);
+        animation: eq-bounce 0.9s ease-in-out infinite;
+      }
+      .eq span:nth-child(2) {
+        animation-delay: 0.25s;
+      }
+      .eq span:nth-child(3) {
+        animation-delay: 0.5s;
+      }
+      @keyframes eq-bounce {
+        0%,
+        100% {
+          height: 4px;
+        }
+        50% {
+          height: 12px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .eq span {
+          animation: none;
+          height: 8px;
+        }
+      }
+
+      /* ── Buttons ──────────────────────────────────────────────── */
+      .btn {
+        font: inherit;
+        font-weight: 700;
+        border-radius: 9999px;
+        padding: 6px 20px;
+        cursor: pointer;
+        border: 1px solid transparent;
+        transition: background-color 100ms cubic-bezier(0.4, 0, 0.2, 1);
+      }
+      .btn-accent {
+        background: var(--accent);
+        color: var(--on-accent);
+      }
+      .btn-accent:hover {
+        background: var(--accent-hover);
+      }
+      .btn-outline {
+        background: none;
+        color: var(--ink);
+        border-color: var(--ink-muted);
+      }
+      .btn-outline:hover {
+        border-color: var(--ink);
+      }
+      .btn-small {
+        font-size: 12px;
+        padding: 3px 12px;
+      }
+      .btn:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+
+      /* ── Forms ────────────────────────────────────────────────── */
+      input,
+      textarea,
+      select {
+        font: inherit;
+        color: var(--ink);
+        background: var(--surface-3);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 6px 10px;
+        width: 100%;
+      }
+      textarea {
+        resize: vertical;
+        min-height: 64px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+      .field {
+        margin-bottom: 12px;
+      }
+      .field label {
+        display: block;
+        font-size: 12px;
+        color: var(--ink-muted);
+        margin-bottom: 4px;
+      }
+      .field .hint {
+        font-size: 11px;
+        color: var(--ink-muted);
+        margin-top: 3px;
+      }
+      .field-row {
+        display: flex;
+        gap: 10px;
+      }
+      .field-row .field {
+        flex: 1;
+      }
+      #create-card {
+        margin: 0 16px 12px;
+        background: var(--surface-2);
+        border-radius: 8px;
+        padding: 16px;
+        overflow-y: auto;
+      }
+      #create-card.hidden {
+        display: none;
+      }
+      #f-env {
+        min-height: 48px;
+      }
+      .chips {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        background: var(--surface-3);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 5px 8px;
+        cursor: text;
+      }
+      .chips input {
+        flex: 1;
+        min-width: 140px;
+        background: none;
+        border: 0;
+        padding: 2px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+      .chips input:focus-visible {
+        outline: none;
+      }
+      .chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 9999px;
+        padding: 1px 10px;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .chip button {
+        background: none;
+        border: 0;
+        color: var(--ink-muted);
+        cursor: pointer;
+        font: inherit;
+        padding: 0;
+      }
+      .chip button:hover {
+        color: var(--ink);
+      }
+
+      /* ── Run detail ───────────────────────────────────────────── */
+      .detail-title {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        flex-wrap: wrap;
+      }
+      .detail-title h1 {
+        font-family: var(--font-mono);
+        font-size: 30px;
+        font-weight: 700;
+        letter-spacing: -0.03em;
+        margin: 0;
+      }
+      .meta-line {
+        color: var(--ink-muted);
+        font-size: 12px;
+        margin: 8px 0 4px;
+      }
+      .meta-line code {
+        font-family: var(--font-mono);
+        color: var(--ink);
+      }
+      .action-row {
+        display: flex;
+        gap: 10px;
+        margin: 14px 0 20px;
+      }
+      .section {
+        margin-top: 22px;
+      }
+      .section h2 {
+        font-size: 16px;
+        font-weight: 700;
+        margin: 0 0 10px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .live-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--accent);
+        animation: pulse 1.2s ease-in-out infinite;
+      }
+      @keyframes pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.3;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .live-dot {
+          animation: none;
+        }
+      }
+
+      #log-panel {
+        background: var(--surface-2);
+        border-radius: 8px;
+        padding: 12px 0;
+        max-height: 420px;
+        overflow-y: auto;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.6;
+      }
+      .log-line {
+        display: grid;
+        grid-template-columns: 56px 1fr;
+        gap: 12px;
+        padding: 0 14px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .log-line .seq {
+        color: var(--ink-muted);
+        text-align: right;
+        user-select: none;
+      }
+      .log-line.stderr .content {
+        color: var(--error);
+      }
+      .log-line.system .content {
+        color: var(--ink-muted);
+        font-style: italic;
+      }
+
+      .artifact-row,
+      .deployment-card {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        background: var(--surface-2);
+        border-radius: 8px;
+        padding: 8px 14px;
+        margin-bottom: 8px;
+        font-size: 13px;
+      }
+      .artifact-row .path {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .artifact-row .size {
+        color: var(--ink-muted);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .artifact-group {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        background: var(--surface-2);
+        border: none;
+        border-radius: 8px;
+        padding: 8px 14px;
+        margin-bottom: 8px;
+        font-size: 13px;
+        color: var(--ink);
+        cursor: pointer;
+        text-align: left;
+      }
+      .artifact-group:hover {
+        background: var(--surface-3, var(--surface-2));
+        filter: brightness(1.15);
+      }
+      .artifact-group .caret {
+        color: var(--ink-muted);
+        width: 12px;
+        flex: none;
+      }
+      .artifact-group .path {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        flex: 1;
+      }
+      .artifact-group .size {
+        color: var(--ink-muted);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .artifact-children {
+        margin: 0 0 8px 20px;
+        border-left: 1px solid var(--surface-2);
+        padding-left: 10px;
+      }
+
+      /* ── Changes (unified-diff viewer) ────────────────────────── */
+      .diff-summary {
+        color: var(--ink-muted);
+        font-size: 12px;
+        margin-bottom: 10px;
+      }
+      .diff-summary .add {
+        color: var(--accent);
+        font-family: var(--font-mono);
+      }
+      .diff-summary .del {
+        color: var(--error);
+        font-family: var(--font-mono);
+      }
+      .diff-file {
+        background: var(--surface-2);
+        border-radius: 8px;
+        margin-bottom: 8px;
+        overflow: hidden;
+      }
+      .diff-file-header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 100%;
+        background: none;
+        border: 0;
+        color: var(--ink);
+        font: inherit;
+        padding: 8px 14px;
+        cursor: pointer;
+        text-align: left;
+      }
+      .diff-file-header:hover {
+        filter: brightness(1.15);
+      }
+      .diff-file-header .caret {
+        color: var(--ink-muted);
+        width: 12px;
+        flex: none;
+      }
+      .diff-file-header .name {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .diff-file-header .stat {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        white-space: nowrap;
+      }
+      .diff-file-header .stat .add {
+        color: var(--accent);
+      }
+      .diff-file-header .stat .del {
+        color: var(--error);
+      }
+      .diff-body {
+        border-top: 1px solid var(--border);
+        overflow-x: auto;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .diff-line {
+        display: block;
+        white-space: pre;
+        padding: 0 14px;
+      }
+      .diff-line.hunk {
+        color: var(--ink-muted);
+        background: var(--surface-3);
+      }
+      .diff-line.add {
+        color: #7ee2a8;
+        background: rgba(29, 185, 84, 0.12);
+      }
+      .diff-line.del {
+        color: #f6a5ae;
+        background: rgba(241, 94, 108, 0.13);
+      }
+      .diff-line.ctx {
+        color: var(--ink-muted);
+      }
+      h2 .count {
+        color: var(--ink-muted);
+        font-weight: 400;
+        font-size: 13px;
+      }
+      .deployment-card {
+        flex-wrap: wrap;
+        border-left: 3px solid var(--border);
+      }
+      /* Distinguish deploy targets at a glance. */
+      .deployment-card.target-local {
+        border-left-color: var(--ink-muted);
+      }
+      .deployment-card.target-cloudflare-pages {
+        border-left-color: #f6821f; /* Cloudflare orange */
+      }
+      .deployment-card .target-tag {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        padding: 1px 8px;
+        border-radius: 9999px;
+        border: 1px solid var(--border);
+        color: var(--ink-muted);
+        white-space: nowrap;
+      }
+      .deployment-card.target-cloudflare-pages .target-tag {
+        color: #f6821f;
+        border-color: #f6821f;
+      }
+      .deployment-card .mono {
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+      .deployment-card .deploy-meta {
+        font-size: 12px;
+        color: var(--ink-muted);
+        white-space: nowrap;
+        cursor: default;
+      }
+      .deployment-card .url {
+        width: 100%;
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+      }
+      .deployment-card .url .url-label {
+        font-size: 11px;
+        color: var(--ink-muted);
+        white-space: nowrap;
+      }
+      .deployment-card .url a {
+        color: var(--accent);
+        font-weight: 700;
+        word-break: break-all;
+      }
+      .deployment-card .err {
+        width: 100%;
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--error);
+        white-space: pre-wrap;
+      }
+      .deploy-form {
+        display: flex;
+        gap: 10px;
+        align-items: flex-end;
+        margin-bottom: 12px;
+        flex-wrap: wrap;
+      }
+      .deploy-form .field {
+        margin: 0;
+        min-width: 180px;
+      }
+
+      /* ── Tables (audit) ───────────────────────────────────────── */
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      th {
+        text-align: left;
+        color: var(--ink-muted);
+        font-weight: 400;
+        border-bottom: 1px solid var(--border);
+        padding: 6px 10px;
+      }
+      td {
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--surface-2);
+        font-family: var(--font-mono);
+        vertical-align: top;
+      }
+      td.detail-cell {
+        color: var(--ink-muted);
+        max-width: 380px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* ── Providers view ───────────────────────────────────────── */
+      .provider-test {
+        display: flex;
+        gap: 10px;
+        align-items: flex-end;
+        margin-bottom: 16px;
+        max-width: 480px;
+      }
+      .provider-result {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        background: var(--surface-2);
+        border-radius: 8px;
+        padding: 8px 14px;
+        margin-bottom: 6px;
+      }
+      .provider-result.ok {
+        color: var(--accent);
+      }
+      .provider-result.fail {
+        color: var(--error);
+      }
+
+      /* ── Active-run bar internals ─────────────────────────────── */
+      #active-bar .info {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+      #active-bar .id {
+        font-family: var(--font-mono);
+        font-size: 13px;
+      }
+      #active-bar .sub {
+        color: var(--ink-muted);
+        font-size: 12px;
+      }
+      #active-bar .mid {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-left: auto;
+      }
+      #active-bar .elapsed {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--ink-muted);
+      }
+
+      /* ── Toast ────────────────────────────────────────────────── */
+      #toast {
+        position: fixed;
+        right: 20px;
+        bottom: 84px;
+        max-width: 420px;
+        background: var(--surface-3);
+        border: 1px solid var(--error);
+        border-radius: 8px;
+        padding: 10px 16px;
+        font-size: 13px;
+        display: none;
+        z-index: 10;
+      }
+      #toast.show {
+        display: block;
+      }
+      #toast .code {
+        font-family: var(--font-mono);
+        color: var(--error);
+        font-weight: 700;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <aside id="sidebar">
+        <div class="brand">Agent<span class="dot">·</span>Runner</div>
+        <button class="nav-btn active" data-view="runs">Runs</button>
+        <button class="nav-btn" data-view="audit">Audit</button>
+        <button class="nav-btn" data-view="providers">Runtime providers</button>
+        <div id="owner-box">
+          <label for="owner-input">Acting as tenant</label>
+          <input id="owner-input" autocomplete="off" spellcheck="false" />
+          <div class="owner-hint">
+            Simulated signed-in identity (sent as <code>X-Owner-Id</code>).
+            Runs, logs and audit are isolated per tenant — switch to view
+            another tenant's data.
+          </div>
+        </div>
+      </aside>
+
+      <main id="main">
+        <!-- Runs: master–detail -->
+        <section id="view-runs" class="view active">
+          <div id="runs-pane">
+            <div class="pane-header">
+              <h1>Runs</h1>
+              <button id="new-run-btn" class="btn btn-accent btn-small">
+                New run
+              </button>
+            </div>
+            <form id="create-card" class="hidden">
+              <div class="field">
+                <label for="f-repo">Repo URL</label>
+                <input
+                  id="f-repo"
+                  required
+                  value="https://github.com/octocat/Hello-World"
+                  placeholder="https://github.com/user/repo.git"
+                />
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="f-ref">Ref (optional)</label>
+                  <input id="f-ref" placeholder="main" />
+                </div>
+                <div class="field">
+                  <label for="f-timeout">Timeout (s, optional)</label>
+                  <input
+                    id="f-timeout"
+                    type="number"
+                    min="1"
+                    placeholder="3600"
+                  />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="f-agent">Agent type</label>
+                  <select id="f-agent" required>
+                    <option value="claude-code">claude-code</option>
+                  </select>
+                  <div class="hint">
+                    `stub` is the built-in credential-free demo agent — use it
+                    to try the full flow without any API key.
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="f-provider">Runtime provider</label>
+                  <select id="f-provider" required>
+                    <option value="local">local</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="f-prompt">Prompt</label>
+                <textarea
+                  id="f-prompt"
+                  required
+                  placeholder="Task instruction for the agent"
+                >
+Write a static web page (index.html) that introduces this repository.</textarea>
+              </div>
+              <div class="field">
+                <label for="f-env">Env vars (plain, non-secret)</label>
+                <textarea id="f-env" spellcheck="false">
+ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
+ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
+                <div class="hint">
+                  .env format — one KEY=VALUE per line; blank lines, #-comments,
+                  and a leading `export ` are ignored. For sensitive values use
+                  secret refs below instead.
+                </div>
+              </div>
+              <div class="field">
+                <label for="f-secret-input">Secret refs</label>
+                <div class="chips" id="secret-chips">
+                  <input
+                    id="f-secret-input"
+                    placeholder="ANTHROPIC_AUTH_TOKEN"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="hint">
+                  Names only — press Enter to add. Values are resolved from the
+                  server's process env and never accepted, stored, or echoed by
+                  the API.
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label for="f-artifacts">Artifact paths (optional)</label>
+                  <input id="f-artifacts" placeholder="dist, build" />
+                  <div class="hint">
+                    Workspace paths collected as artifacts when the run finishes
+                    (comma-separated). Leave empty to collect the
+                    <b>whole workspace</b> (filtered) plus a
+                    <b>changes.patch</b> of the agent's diff.
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="f-idem">Idempotency key (optional)</label>
+                  <input id="f-idem" autocomplete="off" />
+                </div>
+              </div>
+              <div class="action-row" style="margin: 4px 0 0">
+                <button type="submit" class="btn btn-accent">Create run</button>
+                <button
+                  type="button"
+                  id="cancel-create-btn"
+                  class="btn btn-outline"
+                >
+                  Close
+                </button>
+              </div>
+            </form>
+            <div id="run-list"></div>
+          </div>
+          <div id="detail-pane">
+            <div class="empty">Select a run — or create one.</div>
+          </div>
+        </section>
+
+        <!-- Audit -->
+        <section id="view-audit" class="view stacked-view">
+          <h1>Audit log</h1>
+          <div id="audit-table"></div>
+        </section>
+
+        <!-- Providers -->
+        <section id="view-providers" class="view stacked-view">
+          <h1>Runtime providers</h1>
+          <div class="provider-test">
+            <div class="field" style="margin: 0; flex: 1">
+              <label for="p-name">Runtime provider</label>
+              <select id="p-name">
+                <option value="local">local</option>
+              </select>
+            </div>
+            <button id="p-test-btn" class="btn btn-accent">Test</button>
+          </div>
+          <div id="provider-results"></div>
+        </section>
+      </main>
+
+      <!-- Active-run bar (Now Playing adaptation, ui.md §4) -->
+      <footer id="active-bar" class="hidden">
+        <div class="info">
+          <span class="eq" aria-hidden="true"
+            ><span></span><span></span><span></span
+          ></span>
+          <span class="id"></span>
+          <span class="sub"></span>
+        </div>
+        <div class="mid">
+          <span class="badge"></span>
+          <span class="elapsed"></span>
+          <button class="btn btn-outline btn-small" id="bar-cancel-btn">
+            Cancel
+          </button>
+        </div>
+      </footer>
+
+      <div id="toast" role="alert"></div>
+    </div>
+
+    <script>
+      "use strict";
+
+      // ── State ─────────────────────────────────────────────────
+      const TERMINAL = ["succeeded", "failed", "cancelled", "timed_out"];
+      // Fallback for runs that predate `artifactsCollectedAt`: the field stays
+      // null forever, so treat a run finished this long ago as settled rather
+      // than polling indefinitely.
+      const COLLECTION_STALE_MS = 15 * 60 * 1000;
+      const CANCELLABLE = ["queued", "provisioning", "running"];
+      const DEPLOY_TERMINAL = ["succeeded", "failed"];
+      // Synthetic artifact holding the agent's git diff (executor.ts). Rendered
+      // inline as the Changes viewer rather than offered as a raw download.
+      const CHANGES_PATCH_PATH = "changes.patch";
+
+      const state = {
+        owner: localStorage.getItem("ar.owner") || "demo",
+        view: "runs",
+        runs: [],
+        selectedId: null,
+        detail: null, // { run, logCursor, artifacts, deployments: Map<id, dep|null> }
+        // Directory group names currently expanded in the Artifacts tree. Kept
+        // on state so periodic re-renders don't collapse what the user opened.
+        expandedDirs: new Set(),
+        // Per-file diff sections currently expanded in the Changes viewer
+        // (files default to collapsed; this tracks the ones the user opened).
+        expandedDiffs: new Set(),
+        tick: 0,
+        // Fallbacks until GET /meta answers.
+        meta: {
+          agentTypes: ["claude-code", "stub"],
+          providers: ["local"],
+          deployTargets: ["local"],
+          defaults: { timeoutSeconds: 3600 },
+        },
+      };
+
+      const $ = (sel) => document.querySelector(sel);
+      const esc = (s) =>
+        String(s).replace(
+          /[&<>"']/g,
+          (c) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            })[c],
+        );
+
+      // ── API client: every call carries X-Owner-Id ─────────────
+      async function api(path, options = {}) {
+        const headers = Object.assign(
+          { "X-Owner-Id": state.owner },
+          options.body ? { "Content-Type": "application/json" } : {},
+          options.headers || {},
+        );
+        let res;
+        try {
+          res = await fetch(path, Object.assign({}, options, { headers }));
+        } catch (err) {
+          throw { code: "NETWORK_ERROR", message: String(err) };
+        }
+        if (!res.ok) {
+          let envelope = null;
+          try {
+            envelope = await res.json();
+          } catch {
+            /* non-JSON error body */
+          }
+          throw (
+            (envelope && envelope.error) || {
+              code: "HTTP_" + res.status,
+              message: res.statusText,
+            }
+          );
+        }
+        return res.json();
+      }
+
+      let toastTimer;
+      function toast(err) {
+        const el = $("#toast");
+        const details = err.details
+          ? `<div class="mono" style="color:var(--ink-muted);font-size:11px">${esc(JSON.stringify(err.details))}</div>`
+          : "";
+        el.innerHTML = `<span class="code">${esc(err.code || "ERROR")}</span> ${esc(err.message || "")}${details}`;
+        el.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove("show"), 6000);
+      }
+
+      // ── Formatting ────────────────────────────────────────────
+      function rel(iso) {
+        if (!iso) return "";
+        const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+        if (s < 60) return Math.floor(s) + "s ago";
+        if (s < 3600) return Math.floor(s / 60) + "m ago";
+        if (s < 86400) return Math.floor(s / 3600) + "h ago";
+        return new Date(iso).toLocaleDateString();
+      }
+      function duration(fromIso, toIso) {
+        if (!fromIso) return "";
+        const end = toIso ? new Date(toIso).getTime() : Date.now();
+        const s = Math.max(
+          0,
+          Math.floor((end - new Date(fromIso).getTime()) / 1000),
+        );
+        const m = Math.floor(s / 60);
+        return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
+      }
+      function fmtBytes(n) {
+        if (n < 1024) return n + " B";
+        if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+        return (n / 1048576).toFixed(1) + " MB";
+      }
+      const badge = (status) =>
+        `<span class="badge ${esc(status)}">${esc(status)}</span>`;
+      const eq = () =>
+        `<span class="eq" aria-hidden="true"><span></span><span></span><span></span></span>`;
+
+      // ── localStorage: deployment ids created by this console ──
+      const depsKey = () => `ar.deployments.${state.owner}`;
+      function trackedDeployments(runId) {
+        const all = JSON.parse(localStorage.getItem(depsKey()) || "{}");
+        return all[runId] || [];
+      }
+      function trackDeployment(runId, deploymentId) {
+        const all = JSON.parse(localStorage.getItem(depsKey()) || "{}");
+        (all[runId] = all[runId] || []).push(deploymentId);
+        localStorage.setItem(depsKey(), JSON.stringify(all));
+      }
+
+      // ── Run list ──────────────────────────────────────────────
+      async function refreshRuns() {
+        const data = await api("/runs?limit=50");
+        state.runs = data.items;
+        renderRunList();
+        renderActiveBar();
+      }
+
+      function renderRunList() {
+        const el = $("#run-list");
+        if (state.runs.length === 0) {
+          el.innerHTML = `<div class="empty">No runs yet for owner <b>${esc(state.owner)}</b> — create one.</div>`;
+          return;
+        }
+        el.innerHTML = state.runs
+          .map(
+            (r) => `
+            <button class="run-row ${r.id === state.selectedId ? "selected" : ""}" data-run="${esc(r.id)}">
+              <span>${badge(r.status)}</span>
+              <span>
+                <span class="id">${r.status === "running" ? eq() + " " : ""}${esc(r.id)}</span><br />
+                <span class="sub">${esc(r.agentType)} · ${esc(r.provider)}</span>
+              </span>
+              <span class="when">${
+                TERMINAL.includes(r.status) && r.finishedAt
+                  ? rel(r.finishedAt)
+                  : rel(r.createdAt)
+              }</span>
+            </button>`,
+          )
+          .join("");
+        el.querySelectorAll("[data-run]").forEach((btn) =>
+          btn.addEventListener("click", () => selectRun(btn.dataset.run)),
+        );
+      }
+
+      // ── Run detail ────────────────────────────────────────────
+      async function selectRun(id) {
+        state.selectedId = id;
+        state.detail = {
+          run: null,
+          logCursor: 0,
+          logsHtml: [],
+          artifacts: null,
+          // Raw changes.patch text: null = not fetched yet, "" = none/failed.
+          patch: null,
+          // Artifact collection trails the terminal transition (executor runs
+          // it in `finally`), so a terminal run keeps polling until the run's
+          // `artifactsCollectedAt` is stamped (the artifact list is final).
+          collectionDone: false,
+          deployments: new Map(trackedDeployments(id).map((d) => [d, null])),
+        };
+        state.expandedDiffs = new Set();
+        renderRunList();
+        $("#detail-pane").innerHTML = `<div class="empty">Loading…</div>`;
+        try {
+          await refreshDetail(true);
+        } catch (err) {
+          $("#detail-pane").innerHTML =
+            `<div class="empty">Could not load run.</div>`;
+          toast(err);
+        }
+      }
+
+      async function refreshDetail(full) {
+        const d = state.detail;
+        if (!d || !state.selectedId) return;
+        const id = state.selectedId;
+
+        d.run = await api(`/runs/${encodeURIComponent(id)}`);
+
+        // Incremental logs by seq cursor (ui.md §5).
+        const logs = await api(
+          `/runs/${encodeURIComponent(id)}/logs?after=${d.logCursor}&limit=1000`,
+        );
+        if (logs.entries.length > 0) {
+          d.logCursor = logs.nextAfter;
+          for (const e of logs.entries) {
+            d.logsHtml.push(
+              `<div class="log-line ${esc(e.stream)}"><span class="seq">${e.seq}</span><span class="content">${esc(e.content)}</span></div>`,
+            );
+          }
+        }
+
+        // Artifacts: fetch on first load, then keep refetching after the run
+        // turns terminal until the server stamps `artifactsCollectedAt`
+        // (collection trails the terminal transition; non-null means the list
+        // is final). Runs that predate the field settle via the staleness
+        // fallback instead.
+        if (d.artifacts === null && full) {
+          try {
+            d.artifacts = (
+              await api(`/runs/${encodeURIComponent(id)}/artifacts`)
+            ).items;
+          } catch {
+            d.artifacts = [];
+          }
+        }
+        if (TERMINAL.includes(d.run.status) && !d.collectionDone) {
+          const stale =
+            d.run.finishedAt &&
+            Date.now() - Date.parse(d.run.finishedAt) > COLLECTION_STALE_MS;
+          if (d.run.artifactsCollectedAt || stale) d.collectionDone = true;
+          try {
+            d.artifacts = (
+              await api(`/runs/${encodeURIComponent(id)}/artifacts`)
+            ).items;
+          } catch {
+            d.artifacts = d.artifacts || [];
+          }
+        }
+
+        // Fetch the changes.patch text once, when present, for the inline
+        // Changes viewer. Absence is cached as "" so we don't retry each poll.
+        if (
+          d.patch === null &&
+          Array.isArray(d.artifacts) &&
+          d.artifacts.some((a) => a.path === CHANGES_PATCH_PATH)
+        ) {
+          try {
+            d.patch = await fetchArtifactText(id, CHANGES_PATCH_PATH);
+          } catch {
+            d.patch = "";
+          }
+        }
+
+        // Deployments this console created for the run.
+        for (const [depId, dep] of d.deployments) {
+          if (dep && DEPLOY_TERMINAL.includes(dep.status)) continue;
+          try {
+            d.deployments.set(
+              depId,
+              await api(`/deployments/${encodeURIComponent(depId)}`),
+            );
+          } catch {
+            /* keep last known */
+          }
+        }
+
+        renderDetail();
+      }
+
+      /**
+       * The stable, deployment-independent URL for a succeeded deploy, or "".
+       * Cloudflare Pages serves each deployment at `<hash>.<project>.pages.dev`
+       * and the project's latest production build at `<project>.pages.dev`;
+       * derive the latter by dropping the leading hash label. Only meaningful
+       * for cloudflare-pages — local previews are per-deployment by design.
+       */
+      function stableDeployUrl(dep) {
+        if (dep.deployTarget !== "cloudflare-pages" || !dep.url) return "";
+        try {
+          const u = new URL(dep.url);
+          const labels = u.hostname.split(".");
+          // <hash>.<project>.pages.dev → drop <hash> when there's a hash prefix.
+          if (labels.length > 3 && labels.slice(-2).join(".") === "pages.dev") {
+            u.hostname = labels.slice(1).join(".");
+            return u.origin + "/";
+          }
+        } catch {
+          /* malformed URL — no stable variant */
+        }
+        return "";
+      }
+
+      // Render the Artifacts section as a collapsible tree grouped by top-level
+      // directory. Root-level files (e.g. changes.patch) are listed directly and
+      // sorted first; each directory is a toggle header that expands on click.
+      function renderArtifactsTree(artifacts) {
+        const rootFiles = [];
+        const groups = new Map(); // dir → [{ path, name, size, contentType }]
+        for (const a of artifacts) {
+          const slash = a.path.indexOf("/");
+          if (slash === -1) {
+            rootFiles.push(a);
+          } else {
+            const dir = a.path.slice(0, slash);
+            if (!groups.has(dir)) groups.set(dir, []);
+            groups.get(dir).push(a);
+          }
+        }
+        // changes.patch (and any root file) first, then directories A→Z.
+        rootFiles.sort((x, y) => x.path.localeCompare(y.path));
+        const dirNames = [...groups.keys()].sort((x, y) => x.localeCompare(y));
+
+        const fileRow = (a, label) => `
+          <div class="artifact-row">
+            <span class="path">${esc(label)}</span>
+            <span class="size">${fmtBytes(a.size)} · ${esc(a.contentType)}</span>
+            <button class="btn btn-outline btn-small" data-download="${esc(a.path)}">Download</button>
+          </div>`;
+
+        const rootHtml = rootFiles.map((a) => fileRow(a, a.path)).join("");
+
+        const groupHtml = dirNames
+          .map((dir) => {
+            const files = groups.get(dir);
+            const open = state.expandedDirs.has(dir);
+            const header = `
+              <button class="artifact-group" data-dir="${esc(dir)}">
+                <span class="caret">${open ? "▾" : "▸"}</span>
+                <span class="path">${esc(dir)}/</span>
+                <span class="size">${files.length} file${files.length === 1 ? "" : "s"}</span>
+              </button>`;
+            const body = open
+              ? `<div class="artifact-children">${files
+                  .map((a) => fileRow(a, a.path.slice(dir.length + 1)))
+                  .join("")}</div>`
+              : "";
+            return header + body;
+          })
+          .join("");
+
+        return rootHtml + groupHtml;
+      }
+
+      /**
+       * Parse a unified diff (git diff output) into per-file sections. Each
+       * section is { name, added, deleted, lines: [{ kind, text }] } where kind
+       * is "hunk" | "add" | "del" | "ctx". Best-effort: content that doesn't
+       * look like a diff yields a single section carrying the raw lines.
+       */
+      function parseUnifiedDiff(text) {
+        const files = [];
+        let cur = null;
+        const push = (kind, textLine) => {
+          if (cur) cur.lines.push({ kind, text: textLine });
+        };
+        for (const line of text.split("\n")) {
+          if (line.startsWith("diff --git")) {
+            // "diff --git a/path b/path" → prefer the b/ path.
+            const m = line.match(/ b\/(.+)$/);
+            cur = {
+              name: m ? m[1] : line.slice("diff --git ".length),
+              added: 0,
+              deleted: 0,
+              lines: [],
+            };
+            files.push(cur);
+          } else if (!cur) {
+            continue; // preamble before the first file header
+          } else if (
+            line.startsWith("index ") ||
+            line.startsWith("--- ") ||
+            line.startsWith("+++ ") ||
+            line.startsWith("new file") ||
+            line.startsWith("deleted file") ||
+            line.startsWith("similarity ") ||
+            line.startsWith("rename ") ||
+            line.startsWith("old mode") ||
+            line.startsWith("new mode")
+          ) {
+            continue; // file metadata — not shown line-by-line
+          } else if (line.startsWith("@@")) {
+            push("hunk", line);
+          } else if (line.startsWith("+")) {
+            cur.added++;
+            push("add", line);
+          } else if (line.startsWith("-")) {
+            cur.deleted++;
+            push("del", line);
+          } else {
+            push("ctx", line);
+          }
+        }
+        return files;
+      }
+
+      // Render the parsed changes.patch as a collapsible per-file diff viewer.
+      function renderChangesDiff(patch) {
+        const files = parseUnifiedDiff(patch);
+        if (files.length === 0) return "";
+        const totalAdd = files.reduce((n, f) => n + f.added, 0);
+        const totalDel = files.reduce((n, f) => n + f.deleted, 0);
+        const summary = `<div class="diff-summary">${files.length} file${
+          files.length === 1 ? "" : "s"
+        } changed · <span class="add">+${totalAdd}</span> <span class="del">−${totalDel}</span></div>`;
+
+        const body = files
+          .map((f) => {
+            const open = state.expandedDiffs.has(f.name);
+            const header = `
+              <button class="diff-file-header" data-diff="${esc(f.name)}">
+                <span class="caret">${open ? "▾" : "▸"}</span>
+                <span class="name">${esc(f.name)}</span>
+                <span class="stat"><span class="add">+${f.added}</span> <span class="del">−${f.deleted}</span></span>
+              </button>`;
+            const lines = open
+              ? `<div class="diff-body">${f.lines
+                  .map(
+                    (l) =>
+                      `<span class="diff-line ${l.kind}">${esc(l.text || " ")}</span>`,
+                  )
+                  .join("")}</div>`
+              : "";
+            return `<div class="diff-file">${header}${lines}</div>`;
+          })
+          .join("");
+        return summary + body;
+      }
+
+      function renderDetail() {
+        const d = state.detail;
+        if (!d || !d.run) return;
+        const r = d.run;
+        const live = !TERMINAL.includes(r.status);
+        // changes.patch is surfaced by the Changes viewer, so drop it from the
+        // downloadable Artifacts tree to avoid showing it twice.
+        const otherArtifacts = (d.artifacts || []).filter(
+          (a) => a.path !== CHANGES_PATCH_PATH,
+        );
+        // Terminal, but the artifact list is not final yet (collection trails
+        // the terminal transition — a remote workspace download can take a
+        // while). Surfaced next to the status badge AND in the Artifacts
+        // section so "succeeded + empty" is never mistaken for "no output".
+        const collecting =
+          !live && !d.collectionDone && (d.artifacts || []).length === 0;
+        const logPanel = $("#log-panel");
+        const stick =
+          logPanel &&
+          logPanel.scrollHeight - logPanel.scrollTop - logPanel.clientHeight <
+            40;
+        // Re-rendering replaces #log-panel, resetting its scroll to the top;
+        // remember the position so a reader mid-log isn't yanked back up.
+        const prevScrollTop = logPanel ? logPanel.scrollTop : 0;
+
+        // Newest first: entries are in creation order (tracked via push), so
+        // reverse for display without touching the stored order.
+        const deployments = [...d.deployments.entries()]
+          .reverse()
+          .map(([depId, dep]) => {
+            if (!dep)
+              return `<div class="deployment-card"><span class="mono">${esc(depId)}</span><span class="sub">loading…</span></div>`;
+            const stableUrl = stableDeployUrl(dep);
+            const urlRow = (label, href) =>
+              `<span class="url"><span class="url-label">${label}</span><a href="${esc(href)}" target="_blank" rel="noopener">${esc(href)}</a></span>`;
+            const when = rel(dep.createdAt);
+            const took = dep.finishedAt
+              ? duration(dep.createdAt, dep.finishedAt)
+              : "";
+            const meta = [when && `deployed ${when}`, took && `took ${took}`]
+              .filter(Boolean)
+              .join(" · ");
+            return `<div class="deployment-card target-${esc(dep.deployTarget)}">
+                ${badge(dep.status)}
+                <span class="target-tag">${esc(dep.deployTarget)}</span>
+                <span class="mono">${esc(dep.id)}</span>
+                <span class="mono" style="color:var(--ink-muted)">${dep.artifactPath ? "/ " + esc(dep.artifactPath) : "/ (run root)"}</span>
+                ${meta ? `<span class="deploy-meta" title="${esc(new Date(dep.createdAt).toLocaleString())}">${esc(meta)}</span>` : ""}
+                ${stableUrl ? urlRow("stable", stableUrl) : ""}
+                ${dep.url ? urlRow(stableUrl ? "this deploy" : "", dep.url) : ""}
+                ${dep.errorCode ? `<div class="err">${esc(dep.errorCode)}: ${esc(dep.errorMessage || "")}</div>` : ""}
+              </div>`;
+          })
+          .join("");
+
+        $("#detail-pane").innerHTML = `
+          <div class="detail-title">
+            <h1>${esc(r.id)}</h1>
+            ${badge(r.status)}
+            ${r.status === "running" ? eq() : ""}
+            ${collecting ? '<span class="badge collecting"><span class="live-dot"></span>collecting artifacts</span>' : ""}
+          </div>
+          <div class="meta-line">
+            owner <code>${esc(r.ownerId)}</code> · agent <code>${esc(r.agentType)}</code> ·
+            runtime <code>${esc(r.provider)}</code> · timeout <code>${r.timeoutSeconds}s</code>
+          </div>
+          <div class="meta-line">
+            repo <code>${esc(r.source.repoUrl)}</code>${r.source.ref ? ` @ <code>${esc(r.source.ref)}</code>` : ""}
+          </div>
+          <div class="meta-line">
+            created ${rel(r.createdAt)}${r.startedAt ? ` · started ${rel(r.startedAt)}` : ""}${
+              r.finishedAt
+                ? ` · finished ${rel(r.finishedAt)} · took ${duration(r.startedAt || r.createdAt, r.finishedAt)}`
+                : live && r.startedAt
+                  ? ` · elapsed ${duration(r.startedAt, null)}`
+                  : ""
+            }
+          </div>
+          ${
+            r.errorCode
+              ? `<div class="meta-line" style="color:var(--error)">error <code style="color:var(--error)">${esc(r.errorCode)}</code> ${esc(r.errorMessage || "")}</div>`
+              : ""
+          }
+          <div class="action-row">
+            ${CANCELLABLE.includes(r.status) ? `<button class="btn btn-outline" id="cancel-run-btn">Cancel</button>` : ""}
+          </div>
+
+          <div class="section">
+            <h2>Logs ${live ? '<span class="live-dot" title="polling"></span>' : ""}</h2>
+            <div id="log-panel">${
+              d.logsHtml.length
+                ? d.logsHtml.join("")
+                : `<div class="empty">No log entries${live ? " yet" : ""}.</div>`
+            }</div>
+          </div>
+
+          ${
+            d.patch
+              ? `<div class="section">
+                  <h2>Changes</h2>
+                  ${renderChangesDiff(d.patch)}
+                </div>`
+              : ""
+          }
+
+          <div class="section">
+            <h2>Artifacts${otherArtifacts.length ? ` <span class="count">(${otherArtifacts.length})</span>` : ""}</h2>
+            ${
+              otherArtifacts.length
+                ? renderArtifactsTree(otherArtifacts)
+                : collecting
+                  ? `<div class="collecting-note"><span class="live-dot"></span>Collecting artifacts from the runtime — the run has finished, but its output is still being downloaded. This list updates automatically.</div>`
+                  : `<div class="empty">${
+                      live
+                        ? "Collected when the run finishes."
+                        : "No artifacts."
+                    }</div>`
+            }
+          </div>
+
+          <div class="section">
+            <h2>Deployments</h2>
+            ${
+              r.status === "succeeded"
+                ? `<div class="deploy-form">
+                    <div class="field">
+                      <label for="d-target">Deploy target</label>
+                      <select id="d-target">${state.meta.deployTargets
+                        .map(
+                          (t) => `<option value="${esc(t)}">${esc(t)}</option>`,
+                        )
+                        .join("")}</select>
+                    </div>
+                    <button class="btn btn-accent" id="deploy-btn">Deploy</button>
+                  </div>`
+                : ""
+            }
+            ${deployments || `<div class="empty">No deployments for this run${r.status === "succeeded" ? "" : " — deploy becomes available once the run succeeds"}.</div>`}
+          </div>
+        `;
+
+        const panel = $("#log-panel");
+        if (panel && (stick || !logPanel)) panel.scrollTop = panel.scrollHeight;
+        else if (panel) panel.scrollTop = prevScrollTop;
+
+        const cancelBtn = $("#cancel-run-btn");
+        if (cancelBtn)
+          cancelBtn.addEventListener("click", () => cancelRun(r.id));
+        const deployBtn = $("#deploy-btn");
+        if (deployBtn)
+          deployBtn.addEventListener("click", () =>
+            createDeployment(r.id, $("#d-target").value.trim()),
+          );
+        document
+          .querySelectorAll("[data-download]")
+          .forEach((btn) =>
+            btn.addEventListener("click", () =>
+              downloadArtifact(r.id, btn.dataset.download).catch(toast),
+            ),
+          );
+        document.querySelectorAll("[data-dir]").forEach((btn) =>
+          btn.addEventListener("click", () => {
+            const dir = btn.dataset.dir;
+            if (state.expandedDirs.has(dir)) state.expandedDirs.delete(dir);
+            else state.expandedDirs.add(dir);
+            renderDetail();
+          }),
+        );
+        document.querySelectorAll("[data-diff]").forEach((btn) =>
+          btn.addEventListener("click", () => {
+            const name = btn.dataset.diff;
+            if (state.expandedDiffs.has(name)) state.expandedDiffs.delete(name);
+            else state.expandedDiffs.add(name);
+            renderDetail();
+          }),
+        );
+      }
+
+      async function cancelRun(id) {
+        try {
+          await api(`/runs/${encodeURIComponent(id)}/cancel`, {
+            method: "POST",
+          });
+          await Promise.all([refreshRuns(), refreshDetail(false)]);
+        } catch (err) {
+          toast(err);
+        }
+      }
+
+      async function createDeployment(runId, deployTarget) {
+        // Pre-flight: a deploy publishes the run's collected artifacts. With no
+        // artifacts the source directory never exists and the deploy fails with
+        // DEPLOY_ERROR — surface that here instead of after a round-trip.
+        const artifacts = state.detail?.artifacts;
+        if (Array.isArray(artifacts) && artifacts.length === 0) {
+          // Distinguish "nothing was produced" from "not downloaded yet".
+          if (!state.detail.collectionDone) {
+            toast({
+              code: "ARTIFACTS_COLLECTING",
+              message:
+                "Artifacts are still being collected from the runtime — try deploying again in a moment.",
+            });
+            return;
+          }
+          toast({
+            code: "NO_ARTIFACTS",
+            message:
+              "This run produced no artifacts, so there is nothing to deploy. Re-run with a prompt that writes files to the output directory.",
+          });
+          return;
+        }
+        // The server infers the publish root from the run's collected
+        // artifacts (deployment-service.resolveDeployPath); no path is sent.
+        try {
+          const body = { runId, deployTarget };
+          const dep = await api("/deployments", {
+            method: "POST",
+            body: JSON.stringify(body),
+          });
+          trackDeployment(runId, dep.id);
+          state.detail.deployments.set(dep.id, dep);
+          renderDetail();
+        } catch (err) {
+          toast(err);
+        }
+      }
+
+      // Fetch a text artifact's raw content (used by the inline Changes viewer).
+      async function fetchArtifactText(runId, path) {
+        const encoded = path.split("/").map(encodeURIComponent).join("/");
+        const res = await fetch(
+          `/runs/${encodeURIComponent(runId)}/artifacts/${encoded}`,
+          { headers: { "X-Owner-Id": state.owner } },
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.text();
+      }
+
+      async function downloadArtifact(runId, path) {
+        const encoded = path.split("/").map(encodeURIComponent).join("/");
+        const res = await fetch(
+          `/runs/${encodeURIComponent(runId)}/artifacts/${encoded}`,
+          { headers: { "X-Owner-Id": state.owner } },
+        );
+        if (!res.ok) {
+          let envelope = null;
+          try {
+            envelope = await res.json();
+          } catch {
+            /* ignore */
+          }
+          throw (
+            (envelope && envelope.error) || {
+              code: "HTTP_" + res.status,
+              message: res.statusText,
+            }
+          );
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = path.split("/").pop() || "artifact";
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+
+      // ── Active-run bar ────────────────────────────────────────
+      function renderActiveBar() {
+        const bar = $("#active-bar");
+        const active = state.runs.find((r) => !TERMINAL.includes(r.status));
+        if (!active) {
+          bar.classList.add("hidden");
+          return;
+        }
+        bar.classList.remove("hidden");
+        bar.dataset.run = active.id;
+        bar.querySelector(".id").textContent = active.id;
+        bar.querySelector(".sub").textContent =
+          `${active.agentType} · ${active.provider}`;
+        bar.querySelector(".badge").className = `badge ${active.status}`;
+        bar.querySelector(".badge").textContent = active.status;
+        bar.querySelector(".elapsed").textContent = duration(
+          active.createdAt,
+          null,
+        );
+        bar.querySelector(".eq").style.visibility =
+          active.status === "running" ? "visible" : "hidden";
+      }
+
+      $("#active-bar").addEventListener("click", (e) => {
+        if (e.target.closest("#bar-cancel-btn")) return;
+        const id = $("#active-bar").dataset.run;
+        if (id) {
+          switchView("runs");
+          selectRun(id);
+        }
+      });
+      $("#bar-cancel-btn").addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = $("#active-bar").dataset.run;
+        if (id) cancelRun(id);
+      });
+
+      // ── Capability discovery (GET /meta → selects) ────────────
+      function fillSelect(select, options, preferred) {
+        select.innerHTML = options
+          .map((o) => `<option value="${esc(o)}">${esc(o)}</option>`)
+          .join("");
+        // Runs once at load, before any user interaction, so the pre-existing
+        // value is just the static placeholder — always apply `preferred`.
+        if (preferred && options.includes(preferred)) select.value = preferred;
+      }
+
+      async function loadMeta() {
+        try {
+          state.meta = await api("/meta");
+        } catch {
+          /* fall back to the defaults below */
+        }
+        fillSelect($("#f-agent"), state.meta.agentTypes, "claude-code");
+        // Prefer daytona (real remote provider) over local when available.
+        const providers = [...state.meta.providers].sort(
+          (a, b) => (b === "daytona") - (a === "daytona"),
+        );
+        const preferredProvider = providers.includes("daytona")
+          ? "daytona"
+          : "local";
+        fillSelect($("#f-provider"), providers, preferredProvider);
+        fillSelect($("#p-name"), providers, preferredProvider);
+        $("#f-timeout").placeholder = state.meta.defaults.timeoutSeconds;
+      }
+
+      // ── Create-run form ───────────────────────────────────────
+      // Secret refs as chips: names only, Enter/comma to add.
+      // Prefilled for the demo: the built-in claude-code template reads
+      // its credential from this ref, injected into the agent env under the
+      // same name. ANTHROPIC_AUTH_TOKEN (Bearer auth) takes precedence over
+      // ANTHROPIC_API_KEY in claude-code and reliably overrides any token
+      // inherited from the host shell. Remove the chip if a run needs no secret.
+      const secretRefs = ["ANTHROPIC_AUTH_TOKEN"];
+      function renderSecretChips() {
+        $("#secret-chips")
+          .querySelectorAll(".chip")
+          .forEach((c) => c.remove());
+        const input = $("#f-secret-input");
+        for (const name of secretRefs) {
+          const chip = document.createElement("span");
+          chip.className = "chip";
+          chip.textContent = name;
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.textContent = "×";
+          remove.setAttribute("aria-label", `remove ${name}`);
+          remove.addEventListener("click", () => {
+            secretRefs.splice(secretRefs.indexOf(name), 1);
+            renderSecretChips();
+          });
+          chip.appendChild(remove);
+          input.before(chip);
+        }
+      }
+      function addSecretRef() {
+        const input = $("#f-secret-input");
+        for (const name of input.value.split(",")) {
+          const trimmed = name.trim();
+          if (trimmed && !secretRefs.includes(trimmed))
+            secretRefs.push(trimmed);
+        }
+        input.value = "";
+        renderSecretChips();
+      }
+      $("#f-secret-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === ",") {
+          e.preventDefault();
+          addSecretRef();
+        } else if (e.key === "Backspace" && e.target.value === "") {
+          secretRefs.pop();
+          renderSecretChips();
+        }
+      });
+      $("#f-secret-input").addEventListener("blur", addSecretRef);
+      $("#secret-chips").addEventListener("click", () =>
+        $("#f-secret-input").focus(),
+      );
+      // Render the demo's prefilled secret ref chips on load.
+      renderSecretChips();
+
+      /**
+       * Parse .env-style text: KEY=VALUE per line; `#` comments and a
+       * leading `export ` (shell-style paste) are ignored.
+       */
+      function parseEnvText(text) {
+        const env = {};
+        for (const line of text.split("\n")) {
+          let trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#")) continue;
+          if (trimmed.startsWith("export ")) trimmed = trimmed.slice(7).trim();
+          const eq = trimmed.indexOf("=");
+          if (eq < 1) continue;
+          env[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
+        }
+        return env;
+      }
+
+      $("#new-run-btn").addEventListener("click", () =>
+        $("#create-card").classList.toggle("hidden"),
+      );
+      $("#cancel-create-btn").addEventListener("click", () =>
+        $("#create-card").classList.add("hidden"),
+      );
+
+      $("#create-card").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const csv = (v) =>
+          v
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        const env = parseEnvText($("#f-env").value);
+        addSecretRef(); // adopt any name still sitting in the chip input
+        const body = {
+          source: { repoUrl: $("#f-repo").value.trim() },
+          agentType: $("#f-agent").value,
+          prompt: $("#f-prompt").value,
+          provider: $("#f-provider").value,
+        };
+        if ($("#f-ref").value.trim())
+          body.source.ref = $("#f-ref").value.trim();
+        if ($("#f-timeout").value)
+          body.timeoutSeconds = Number($("#f-timeout").value);
+        if (Object.keys(env).length) body.env = env;
+        if (secretRefs.length) body.secretRefs = [...secretRefs];
+        const artifactPaths = csv($("#f-artifacts").value);
+        if (artifactPaths.length) body.artifactPaths = artifactPaths;
+        const headers = {};
+        if ($("#f-idem").value.trim())
+          headers["Idempotency-Key"] = $("#f-idem").value.trim();
+
+        try {
+          const run = await api("/runs", {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+          });
+          $("#create-card").classList.add("hidden");
+          await refreshRuns();
+          selectRun(run.id);
+        } catch (err) {
+          toast(err);
+        }
+      });
+
+      // ── Audit view ────────────────────────────────────────────
+      async function refreshAudit() {
+        const data = await api("/audit-logs?limit=100");
+        $("#audit-table").innerHTML = data.items.length
+          ? `<table>
+              <thead><tr><th>action</th><th>target</th><th>outcome</th><th>detail</th><th>at</th></tr></thead>
+              <tbody>${data.items
+                .map(
+                  (a) => `<tr>
+                    <td>${esc(a.action)}</td>
+                    <td>${esc(a.targetType)}/${esc(a.targetId)}</td>
+                    <td style="color:${a.outcome === "success" ? "var(--accent)" : "var(--error)"}">${esc(a.outcome)}</td>
+                    <td class="detail-cell" title="${a.detail ? esc(JSON.stringify(a.detail)) : ""}">${a.detail ? esc(JSON.stringify(a.detail)) : ""}</td>
+                    <td>${esc(new Date(a.createdAt).toLocaleString())}</td>
+                  </tr>`,
+                )
+                .join("")}</tbody>
+            </table>`
+          : `<div class="empty">No audit entries for owner <b>${esc(state.owner)}</b>.</div>`;
+      }
+
+      // ── Providers view ────────────────────────────────────────
+      $("#p-test-btn").addEventListener("click", async () => {
+        const name = $("#p-name").value.trim();
+        if (!name) return;
+        const results = $("#provider-results");
+        const line = document.createElement("div");
+        line.className = "provider-result";
+        line.textContent = `${name} … testing`;
+        results.prepend(line);
+        try {
+          const r = await api("/providers/test", {
+            method: "POST",
+            body: JSON.stringify({ provider: name }),
+          });
+          line.classList.add("ok");
+          line.textContent = `${r.provider} ✓ ok · ${Math.round(r.latencyMs)}ms`;
+        } catch (err) {
+          line.classList.add("fail");
+          line.textContent = `${name} ✗ ${err.code}: ${err.message}`;
+        }
+      });
+
+      // ── Navigation + owner switching ──────────────────────────
+      function switchView(view) {
+        state.view = view;
+        document
+          .querySelectorAll(".nav-btn")
+          .forEach((b) =>
+            b.classList.toggle("active", b.dataset.view === view),
+          );
+        document
+          .querySelectorAll(".view")
+          .forEach((v) => v.classList.remove("active"));
+        $(`#view-${view}`).classList.add("active");
+        if (view === "audit") refreshAudit().catch(toast);
+      }
+      document
+        .querySelectorAll(".nav-btn")
+        .forEach((b) =>
+          b.addEventListener("click", () => switchView(b.dataset.view)),
+        );
+
+      const ownerInput = $("#owner-input");
+      ownerInput.value = state.owner;
+      ownerInput.addEventListener("change", () => {
+        state.owner = ownerInput.value.trim() || "demo";
+        ownerInput.value = state.owner;
+        localStorage.setItem("ar.owner", state.owner);
+        // Everything on screen is owner-scoped: reset and refetch.
+        state.selectedId = null;
+        state.detail = null;
+        $("#detail-pane").innerHTML =
+          `<div class="empty">Select a run — or create one.</div>`;
+        $("#provider-results").innerHTML = "";
+        refreshRuns().catch(toast);
+        if (state.view === "audit") refreshAudit().catch(toast);
+      });
+
+      // ── Poll loop (cadence per ui.md §6) ──────────────────────
+      setInterval(() => {
+        state.tick++;
+        const hasPendingDeploy =
+          state.detail &&
+          state.detail.deployments &&
+          [...state.detail.deployments.values()].some(
+            (dep) => dep && !DEPLOY_TERMINAL.includes(dep.status),
+          );
+        // Artifact collection trails the terminal transition, so a terminal
+        // run keeps polling until refreshDetail marks collection done
+        // (`artifactsCollectedAt` stamped, or the staleness fallback).
+        const artifactsPending =
+          state.detail &&
+          state.detail.run &&
+          TERMINAL.includes(state.detail.run.status) &&
+          !state.detail.collectionDone;
+        const detailLive =
+          state.detail &&
+          state.detail.run &&
+          (!TERMINAL.includes(state.detail.run.status) ||
+            hasPendingDeploy ||
+            artifactsPending);
+        if (detailLive) refreshDetail(false).catch(() => {});
+        if (state.tick % 2 === 0) refreshRuns().catch(() => {});
+        if (state.tick % 5 === 0 && state.view === "audit")
+          refreshAudit().catch(() => {});
+      }, 1000);
+
+      loadMeta();
+      refreshRuns().catch(toast);
+    </script>
+  </body>
+</html>
