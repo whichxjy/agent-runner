@@ -167,7 +167,7 @@ Note the two distinct "preview" notions:
 ## 7. Technical requirements
 
 - TypeScript service; SQLite or PostgreSQL for persistence.
-- Single-command local startup (e.g. `pnpm dev` or `docker compose up`).
+- Single-command local startup (`pnpm dev`).
 - A documented schema initialization step.
 - A README covering setup, testing, API usage, data model, provider and deploy adapter design, agent command substitution, and how each production requirement (§6) is implemented.
 - A demo script exercising the full flow end to end on the local path.

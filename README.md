@@ -28,11 +28,7 @@ pnpm install
 pnpm dev          # start the server on http://localhost:3000 (migrations run on boot)
 ```
 
-Then open **http://localhost:3000/ui** for the web console, or drive the API directly (see below). Docker alternative:
-
-```bash
-docker compose up --build    # same server; SQLite + artifacts persist in a named volume
-```
+Then open **http://localhost:3000/ui** for the web console, or drive the API directly (see below).
 
 ### One-command demo
 
@@ -58,7 +54,7 @@ All configuration is environment variables, validated once at startup (`src/conf
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | HTTP listen address |
-| `NODE_ENV` | `development` | Standard Node environment (`production` in Docker) |
+| `NODE_ENV` | `development` | Standard Node environment |
 | `PUBLIC_BASE_URL` | derived | Base URL used in local preview links |
 | `DATA_DIR` | `./data` | SQLite file + artifact bytes |
 | `RUN_TIMEOUT_SECONDS_DEFAULT` | `3600` | Default run timeout (max 86400) |
@@ -238,7 +234,7 @@ The same conventions as the built-in `claude-code` template apply: install the C
 
 **Audit log.** `run.created`, `agent.started`, `run.cancelled`, `deployment.created`, `deployment.finished` (with success/failure outcome), and `runtime.destroyed` (with success/failure outcome) are recorded — synchronously, inside the same transaction as the state change where one exists — and queryable at `GET /audit-logs`.
 
-**Persistence.** Runs, logs, artifact metadata, deployments, and audit logs are in SQLite; artifact bytes on disk. Everything survives restarts (Docker setup mounts `/data` as a volume).
+**Persistence.** Runs, logs, artifact metadata, deployments, and audit logs are in SQLite; artifact bytes on disk. Everything survives restarts; when the control plane itself is deployed, point `DATA_DIR` at a persistent disk.
 
 **Cleanup.** Runtime destruction is owned by the run lifecycle: the executor's `finally` destroys the runtime on every terminal path exactly once (audited), and a boot-time crash-recovery sweep settles any run left in-flight by a dead process — `timed_out` when its deadline passed during the downtime, `failed` (`ORCHESTRATOR_RESTARTED`) otherwise — and best-effort-destroys its persisted runtime handle. Cleanup never touches the runtime of a healthy running run — cancel/timeout only win the status CAS and abort the signal.
 

@@ -217,7 +217,7 @@ POST /deployments (runId, deployTarget, artifactPath?)
 
 - All operator configuration comes from the process environment, parsed and validated once at startup (`config/env.ts`). Missing required config for an *enabled* cloud path fails fast; the local paths need no config. Agent templates can be added or replaced without touching source via `AGENT_TEMPLATES_JSON` (a JSON registry merged onto the built-ins).
 - Startup sequence (`index.ts`): load config → open DB → run migrations (`§7` schema init step) → build adapter registries → build the artifact store and agent templates → **crash recovery** (mark non-terminal runs `failed` — or `timed_out` when their deadline passed during the downtime — and best-effort destroy their runtimes; see [run-lifecycle.md](run-lifecycle.md)) → start worker loop → build Fastify app → listen.
-- Single command: `pnpm dev` (tsx) for local; `docker compose up` builds the same entrypoint with a mounted data volume.
+- Single command: `pnpm dev` (tsx).
 
 ## 7. Cross-cutting concerns
 

@@ -29,7 +29,7 @@ Provider and deploy-target selection are already fixed by their dedicated docs: 
 - [x] ESLint (type-aware) + Prettier + `lint`/`format` scripts
 - [x] `config/env.ts` (Zod-parsed process env → typed config)
 - [x] `config/agent-templates.ts` (agentType → command / setupCommands / env)
-- [x] `pnpm dev` (tsx) entrypoint; `docker compose up` with a mounted data volume
+- [x] `pnpm dev` (tsx) entrypoint
 
 ## Phase 1 — Storage layer
 
