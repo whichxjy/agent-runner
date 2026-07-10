@@ -6,6 +6,7 @@ import { buildProviderRegistry } from "./adapters/runtime/registry.js";
 import { readStubAgentSource } from "./adapters/runtime/stub-agent-source.js";
 import { executeDeployment } from "./core/deployments/deploy-executor.js";
 import { Worker, recoverInFlightRuns } from "./core/runs/worker.js";
+import { createRedactor } from "./core/secrets/redactor.js";
 import { createDatabase } from "./storage/db.js";
 import { createArtifactStore } from "./storage/artifact-store.js";
 import { applyMigrations } from "./storage/migrate.js";
@@ -29,6 +30,16 @@ async function main(): Promise<void> {
   const artifactStore = createArtifactStore(config.storage.dataDir);
 
   const templates = buildAgentTemplates(config.agents.templateOverrides);
+
+  // Deploy adapters shell out to external CLIs/APIs that may echo their own
+  // credentials; redact the configured ones from persisted deploy logs.
+  const deployLogRedactor = createRedactor(config.redaction.minLength);
+  for (const credential of [
+    config.daytona.apiKey,
+    config.cloudflarePages.apiToken,
+  ]) {
+    if (credential) deployLogRedactor.register(credential);
+  }
 
   const executorDeps: ExecutorDeps = {
     db: database.db,
@@ -59,7 +70,12 @@ async function main(): Promise<void> {
     // Publish out-of-band so POST /deployments can return 201 immediately.
     onDeploymentCreated: (deployment) => {
       void executeDeployment(
-        { db: database.db, deployRegistry, artifactStore },
+        {
+          db: database.db,
+          deployRegistry,
+          artifactStore,
+          redactor: deployLogRedactor,
+        },
         deployment,
       );
     },

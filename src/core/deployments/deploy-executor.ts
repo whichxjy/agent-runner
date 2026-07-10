@@ -1,13 +1,14 @@
-import { join } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import {
   setDeploymentLogs,
   updateDeploymentStatus,
 } from "../../storage/repositories/deployment-repository.js";
 import { recordAudit } from "../audit/audit-service.js";
-import { AppError } from "../errors.js";
+import { AppError, DeployError } from "../errors.js";
 import type { DeployAdapter } from "../../adapters/deploy/adapter.js";
 import type { DeployRegistry } from "../../adapters/deploy/registry.js";
 import type { ArtifactStore } from "../../storage/artifact-store.js";
+import type { Redactor } from "../secrets/redactor.js";
 import type { Db } from "../../storage/db.js";
 import type { Deployment } from "../../storage/schema.js";
 
@@ -30,6 +31,13 @@ export interface DeployExecutorDeps {
   db: Db;
   deployRegistry: DeployRegistry;
   artifactStore: ArtifactStore;
+  /**
+   * Redacts adapter log lines before they are persisted to `logs_json`, so a
+   * deploy CLI/API echoing its credentials (e.g. a Cloudflare token) never
+   * lands in the database. Mirrors the run log pipeline's redaction (§2.2);
+   * the composition root registers the configured provider/deploy credentials.
+   */
+  redactor?: Redactor;
   now?: () => Date;
 }
 
@@ -71,7 +79,7 @@ export async function executeDeployment(
     logLines.push(
       logLines.length === MAX_DEPLOY_LOG_LINES - 1
         ? "[deploy log truncated]"
-        : line,
+        : (deps.redactor?.redact(line) ?? line),
     );
     setDeploymentLogs(deps.db, deployment.id, logLines);
   };
@@ -140,6 +148,27 @@ function finishDeployment(
   });
 }
 
+/**
+ * Resolve the deploy source directory, rejecting any `artifactPath` that
+ * escapes the run's artifact directory. The API schema already rejects
+ * traversal lexically; this re-check on the resolved path is defence in depth
+ * for non-HTTP callers, so a deploy can never publish another run's artifacts.
+ */
+function resolveSourceDir(runDir: string, artifactPath: string | null): string {
+  if (!artifactPath) return runDir;
+  if (isAbsolute(artifactPath)) {
+    throw new DeployError(`artifactPath must be relative: ${artifactPath}`);
+  }
+  const resolved = resolve(runDir, artifactPath);
+  const rel = relative(runDir, resolved);
+  if (rel.startsWith("..")) {
+    throw new DeployError(
+      `artifactPath escapes the run's artifact directory: ${artifactPath}`,
+    );
+  }
+  return resolved;
+}
+
 /** Resolve the source directory and invoke the adapter. */
 async function runAdapter(
   deps: DeployExecutorDeps,
@@ -148,9 +177,7 @@ async function runAdapter(
   onLog: (line: string) => void,
 ): Promise<{ url: string }> {
   const runDir = deps.artifactStore.runDir(deployment.runId);
-  const sourceDir = deployment.artifactPath
-    ? join(runDir, deployment.artifactPath)
-    : runDir;
+  const sourceDir = resolveSourceDir(runDir, deployment.artifactPath);
 
   return adapter.deploy({
     deploymentId: deployment.id,

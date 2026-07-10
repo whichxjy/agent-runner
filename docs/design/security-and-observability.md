@@ -28,6 +28,7 @@ The strongest security invariant: **secret values never persist anywhere** — n
 - The log pipeline (`§3.5`) passes every chunk through the redactor **before** it is written to `run_logs`: each registered value is scan-and-replaced with `[REDACTED]`. Redaction happens on the single write path, so no unredacted chunk is ever persisted — "redaction by construction, not by convention" (`§6.2`).
 - Redaction covers both agent stdout/stderr and control-plane `system` events.
 - Values are also excluded from artifact metadata and every API response by never being stored in the first place.
+- **Deployment logs are redacted too.** The deploy executor passes adapter progress lines through a redactor seeded with the configured provider/deploy credentials (e.g. the Cloudflare token) before persisting them to `deployments.logs_json`, so a deploy CLI/API echoing its own credential never lands in the database.
 - **Artifact contents are redacted too (text only).** The artifact collector passes every file that decodes as strict UTF-8 through the same per-run redactor before persisting — classification is by decodability, not extension, so extensionless files and `changes.patch` are covered. Binary files pass through byte-identical (a decode → replace → re-encode round-trip would corrupt them), so a secret embedded inside a binary artifact is not scanned; the workspace filter additionally drops secret-*named* files (`.env`, `*.pem`, `id_rsa`, …) from the default collected set.
 
 ### 2.3 Plain env vars are NOT secret
