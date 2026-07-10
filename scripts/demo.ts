@@ -183,7 +183,7 @@ async function bootInProcess(): Promise<BootedServer> {
   const providers = buildProviderRegistry(config);
   const deployRegistry = buildDeployRegistry(config);
   const artifactStore = createArtifactStore(config.storage.dataDir);
-  const templates = buildAgentTemplates();
+  const templates = buildAgentTemplates(config.agents.templateOverrides);
 
   const executorDeps: ExecutorDeps = {
     db: database.db,

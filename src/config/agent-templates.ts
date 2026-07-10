@@ -85,6 +85,11 @@ const BUILTIN_TEMPLATES: AgentTemplateRegistry = {
       "--dangerously-skip-permissions",
       PROMPT_PLACEHOLDER,
     ],
+    // The CLI's postinstall (native binary download) runs as part of `npm
+    // install`; the default Daytona image has `ignore-scripts=false`
+    // (verified). A custom DAYTONA_IMAGE with `ignore-scripts=true` would
+    // need an extra `node .../claude-code/install.cjs` setup command via the
+    // AGENT_TEMPLATES_JSON override.
     setupCommands: [
       [
         "npm",
@@ -92,12 +97,6 @@ const BUILTIN_TEMPLATES: AgentTemplateRegistry = {
         "--prefix",
         CLAUDE_CLI_PREFIX,
         "@anthropic-ai/claude-code",
-      ],
-      // Runs the CLI's postinstall (native binary download) explicitly, so the
-      // install also works on hosts whose npm config sets ignore-scripts.
-      [
-        "node",
-        `${CLAUDE_CLI_PREFIX}/node_modules/@anthropic-ai/claude-code/install.cjs`,
       ],
     ],
     env: {},

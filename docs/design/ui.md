@@ -94,7 +94,7 @@ Desktop-first three-region layout (the console is a reviewer/operator tool; mobi
 
 **Log panel**:
 
-- `--surface-2` card, monospace lines, `seq` numbers in `--ink-muted` gutter, stderr lines tinted `--error`
+- `--surface-2` card, monospace lines, `seq` numbers in `--ink-muted` gutter, stderr lines tinted `--warn` (many CLIs write non-error status output to stderr, so it is not rendered as error-red), `agent` lines (the agent's own stdout — its answer) marked with a `--accent` left bar and a faint accent background tint
 - Polls `GET /runs/:id/logs` incrementally by `seq` while the run is live; auto-scrolls to bottom unless the user has scrolled up (sticky-follow)
 - A small green "live" dot pulses while polling a non-terminal run
 

@@ -36,6 +36,11 @@ interface ExecOptions {
   onOutput?: (chunk: { stream: 'stdout' | 'stderr'; data: string }) => void;
   /** Cooperative cancellation (cancel/timeout). */
   signal?: AbortSignal;
+  /** Hint: no live output needed; command is short-lived and safe to re-run
+   *  on a transient failure. Remote providers may use a cheap one-shot call
+   *  (single round-trip) instead of a streaming session and deliver output as
+   *  one stdout chunk (stderr possibly merged in). Ignorable. */
+  buffered?: boolean;
 }
 
 interface ListFilesOptions {
@@ -108,7 +113,7 @@ Maps near-isomorphically onto the Daytona SDK ([runtime-provider-selection.md](.
 | Interface method | Daytona SDK |
 | :--------------- | :---------- |
 | `create`         | `daytona.create({ image: <operator default> })` + `fs.createFolder` (per-run workspace) |
-| `exec`           | session API: `executeSessionCommand({ runAsync })` + streamed `getSessionCommandLogs`; abort → `deleteSession` |
+| `exec`           | session API: `executeSessionCommand({ runAsync })` + streamed `getSessionCommandLogs`; abort → `deleteSession`. `buffered` → one-shot `executeCommand` (single round-trip) |
 | `uploadFile`     | `sandbox.fs.uploadFile(...)` (native) |
 | `downloadFile`   | `sandbox.fs.downloadFile(...)` (native) |
 | `downloadWorkspaceTar` | one `tar -czf <workspace>.artifacts.tgz` exec (sibling path, so the archive cannot include itself) + one `fs.downloadFile` |
@@ -116,13 +121,15 @@ Maps near-isomorphically onto the Daytona SDK ([runtime-provider-selection.md](.
 | `getPreviewUrl`  | `sandbox.getPreviewLink(port)` (returns full `https://` URL) |
 | `healthCheck`    | authenticated list call, timed |
 
-A sandbox's default directory is the user's non-empty home, so `create` provisions a dedicated `~/agent-runner/<runId>` workspace (workspace contract above) and stores its path on the handle; all exec/file operations resolve against it. `exec` uses the session API rather than the one-shot `executeCommand` because the latter only returns output on completion — sessions stream logs live and can be deleted to interrupt a cancelled run. Session commands take a single shell string, so argv/cwd/env are composed into one safely single-quoted command line.
+A sandbox's default directory is the user's non-empty home, so `create` provisions a dedicated `~/agent-runner/<runId>` workspace (workspace contract above) and stores its path on the handle; all exec/file operations resolve against it. `exec` uses the session API rather than the one-shot `executeCommand` because the latter only returns output on completion — sessions stream logs live and can be deleted to interrupt a cancelled run. The exception is `buffered` execs (short-lived idempotent plumbing like the collection-time git/tar commands): those take the one-shot `executeCommand`, a single toolbox round-trip where the session flow costs five (measured ~2s vs ~5-6s per command). Both forms take a single shell string, so argv/cwd/env are composed into one safely single-quoted command line.
 
 Base image is operator configuration (default Daytona sandbox image ships git/node, `§3.3`). Credentials (`DAYTONA_API_KEY`) come from process env.
 
 Robustness measures (implemented):
 
-- **Transient-network retry.** SDK calls are retried with linear backoff on transient network failures (connection reset, DNS hiccup, …); anything else fails fast.
+- **Transient-network retry.** SDK calls are retried with linear backoff on transient network failures (connection reset, DNS hiccup, …); anything else fails fast. Every retry is logged to the server console (`[daytona] <call> failed (attempt n/3), retrying: <error>`) — a stalled request otherwise eats its whole timeout invisibly.
+- **Widened create budget + orphan reclaim.** The SDK waits for a new sandbox to start with a default 60s budget that Daytona intermittently exceeds, so `create` passes a 180s allowance. When create still fails (or a post-create step does), the sandbox may exist with no handle for the executor to destroy — the provider reclaims it by run-id label, best-effort, with auto-stop as the remaining backstop.
+- **Tiered slow-call timeout.** Buffered execs and file transfers (upload, download, workspace-archive fetch) are usually seconds but may legitimately run long, so attempt 1 carries the tight request timeout (stall recovery in ~30s — stalled connections were observed eating the full 180s allowance on both an exec and the archive download) and retries carry the slow one; idempotency (the `buffered` contract, and file transfers by nature) makes the kill-and-retry safe.
 - **Duplicate-safe command start.** Starting a session command is retried, but a plain retry could run it twice (the request may have reached the sandbox before the connection dropped) — each retry first checks the exec-private session for an already-started command and adopts it.
 - **Exit-code poll.** The log stream can close a beat before the exit code is recorded, so the provider polls for the exit code after the stream ends; a transient mid-stream drop degrades to that poll rather than failing the run.
 - **Sandbox lifetime & labels.** Sandboxes are created with `autoStopInterval: 0` (the control plane is the lifetime authority) and an `agent-runner/run-id` label for traceability.

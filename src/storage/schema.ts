@@ -33,7 +33,9 @@ export const RUN_STATUSES = [
 ] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
-export const LOG_STREAMS = ["stdout", "stderr", "system"] as const;
+// `agent` is the agent process's stdout (its answer), distinguished from the
+// `stdout` of clone/setup commands so the UI can highlight it.
+export const LOG_STREAMS = ["stdout", "stderr", "system", "agent"] as const;
 export type LogStream = (typeof LOG_STREAMS)[number];
 
 export const DEPLOYMENT_STATUSES = [

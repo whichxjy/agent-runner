@@ -65,7 +65,7 @@ Append-only log chunks (`§3.5`).
 | `run_id`     | text          | FK → runs.id; leading column of the composite PK, so no standalone index |
 | `seq`        | integer       | monotonic per run; cursor for `?after=` polling |
 | `timestamp`  | integer       | epoch ms |
-| `stream`     | text          | `stdout`\|`stderr`\|`system` (lifecycle events) |
+| `stream`     | text          | `stdout`\|`stderr`\|`system` (lifecycle events)\|`agent` (the agent process's stdout, tagged by the executor so the UI can highlight the answer) |
 | `content`    | text          | already redacted before insert (`§6.2`) |
 
 Primary key: `(run_id, seq)`. This composite PK makes cursor polling a range scan and guarantees ordering. `seq` is allocated per-run by the log pipeline.

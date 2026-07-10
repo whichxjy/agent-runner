@@ -93,9 +93,12 @@ The real cloud paths. They need live credentials to verify end-to-end, so they a
 - [x] `DaytonaProvider` (real remote runtime; `DAYTONA_API_KEY`) + register in the provider registry
 - [x] `CloudflarePagesAdapter` (Direct Upload; `CF_API_TOKEN`/`CF_ACCOUNT_ID`) + register in the deploy registry
 
-## Deferred improvements
+## Resolved notes & known limitations
 
-- **Workspace pollution for real agents** — resolved. The stub is injected only for `agentType=stub`, so a real agent sees the cloned repo exactly as-is. The `claude-code` template installs its CLI under the in-workspace `.agent-runner/` prefix (`AGENT_TOOLING_DIR`), which the workspace filter excludes from artifacts and — via git pathspecs carried by both `git add -N` and `git diff` — from `changes.patch`, so the repo tree stays pristine even without a `.gitignore`. The stub follows the same rule: it is injected as `.agent-runner/stub-agent.mjs`, so it never appears in artifacts or `changes.patch` either. Operator templates via `AGENT_TEMPLATES_JSON` follow the `.agent-runner/` prefix by convention only — nothing enforces it.
+Items that were once deferred and how they ended up, plus limitations that remain by design.
+
+- **Workspace pollution for real agents** — resolved. The stub is injected only for `agentType=stub`, so a real agent sees the cloned repo exactly as-is. The `claude-code` template installs its CLI under the in-workspace `.agent-runner/` prefix (`AGENT_TOOLING_DIR`), which the workspace filter excludes from artifacts and — via git pathspecs carried by both `git add -N` and `git diff` — from `changes.patch`, so the repo tree stays pristine even without a `.gitignore`. The stub follows the same rule: it is injected as `.agent-runner/stub-agent.mjs`, so it never appears in artifacts or `changes.patch` either.
+- **Operator template tooling prefix is unenforced** — known limitation. Operator templates via `AGENT_TEMPLATES_JSON` follow the `.agent-runner/` prefix by convention only; nothing validates it, so a template that installs tooling elsewhere will leak it into artifacts and `changes.patch`.
 
 ## Phase 8 — Deliverables
 

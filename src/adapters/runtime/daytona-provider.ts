@@ -53,6 +53,73 @@ const ABORTED_EXIT_CODE = 143;
 /** Poll interval while waiting for a session command's exit code. */
 const EXIT_CODE_POLL_MS = 500;
 
+/** Poll interval of the stall watchdog while the log stream is open. */
+const STREAM_WATCH_POLL_MS = 5_000;
+
+/** How long a still-open stream may flush after the command's exit code is known. */
+const STREAM_FLUSH_GRACE_MS = 5_000;
+
+/**
+ * Wall-clock guard for a single SDK request. The SDK's axios instance sets a
+ * 24-hour timeout, so a silently stalled connection (observed through a local
+ * HTTP proxy: the request neither completes nor errors) would otherwise block
+ * the run pipeline indefinitely — the run sits in `provisioning` and the
+ * executor's cleanup never runs. Timed-out requests are abandoned, not
+ * aborted; callers retry with a fresh request, which is safe because every
+ * wrapped call is idempotent (command starts go through
+ * `startSessionCommand`'s adopt-on-retry protocol instead).
+ */
+const REQUEST_TIMEOUT_MS = 30_000;
+/** Allowance for calls that move file contents or provision a sandbox. */
+const SLOW_REQUEST_TIMEOUT_MS = 180_000;
+
+class RequestTimeoutError extends Error {
+  constructor(what: string, ms: number) {
+    super(`Daytona request timed out after ${ms}ms: ${what}`);
+    this.name = "RequestTimeoutError";
+  }
+}
+
+async function withTimeout<T>(
+  what: string,
+  ms: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new RequestTimeoutError(what, ms)), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Sandboxes are normally destroyed by the executor, but when the control
+ * plane dies mid-run (crash, killed demo process with a throwaway DB) the
+ * recorded handle is lost and the sandbox would run — and bill — forever.
+ * Auto-stop after this much inactivity is the leak backstop. It is set well
+ * above the default 1-hour run timeout; an agent quiet for longer than this
+ * mid-exec would have its sandbox stopped and the run failed, a trade-off
+ * accepted to bound the cost of orphans.
+ */
+const AUTO_STOP_MINUTES = 120;
+
+/** Sandbox label carrying the owning run's id (crash cleanup + reclaim). */
+const RUN_ID_LABEL = "agent-runner/run-id";
+
+/**
+ * SDK-side allowance (seconds) for a sandbox to be created AND started. The
+ * SDK default is 60s, which Daytona intermittently exceeds — observed failing
+ * two runs in a row at provisioning while a create moments later took ~1.5s.
+ */
+const CREATE_TIMEOUT_SECONDS = 180;
+
 function daytonaRaw(h: RuntimeHandle): DaytonaRuntimeRaw {
   const raw = h.raw as Partial<DaytonaRuntimeRaw> | undefined;
   if (
@@ -127,8 +194,27 @@ const RETRY_BASE_DELAY_MS = 500;
 const TRANSIENT_ERROR_PATTERN =
   /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|socket disconnected|socket hang up|other side closed|fetch failed|network/i;
 
+/**
+ * Failures that provably occur before the request is sent (DNS, refused
+ * connection, TLS handshake cut short). Unlike the transient pattern below,
+ * these are safe to retry even for non-idempotent calls: the server cannot
+ * have acted on a request that never went out.
+ */
+const PRE_CONNECTION_ERROR_PATTERN =
+  /ECONNREFUSED|EAI_AGAIN|ENOTFOUND|before secure TLS connection was established/i;
+
+function isPreConnectionError(err: unknown): boolean {
+  for (let cause: unknown = err; cause instanceof Error; cause = cause.cause) {
+    if (PRE_CONNECTION_ERROR_PATTERN.test(cause.message)) return true;
+  }
+  return false;
+}
+
 function isTransientNetworkError(err: unknown): boolean {
   if (err instanceof DaytonaNotFoundError) return false;
+  // A request that hit our wall-clock guard is by definition a stalled
+  // connection — retry it like any other transient network failure.
+  if (err instanceof RequestTimeoutError) return true;
   // Walk the `cause` chain: undici wraps the socket error in a generic
   // "fetch failed" TypeError whose cause carries the real code.
   for (let cause: unknown = err; cause instanceof Error; cause = cause.cause) {
@@ -138,17 +224,30 @@ function isTransientNetworkError(err: unknown): boolean {
 }
 
 /**
+ * A retry that would otherwise be invisible: a stalled request silently eats
+ * its whole timeout, which from the outside looks like "the run is stuck".
+ * Logged to the server console — the provider has no run-log handle.
+ */
+function warnRetry(what: string, attempt: number, err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  console.warn(
+    `[daytona] ${what} failed (attempt ${attempt}/${RETRY_ATTEMPTS}), retrying: ${message}`,
+  );
+}
+
+/**
  * Run `fn`, retrying up to RETRY_ATTEMPTS times (linear backoff) when it fails
  * with a transient network error. Only safe for idempotent calls — command
  * starts go through `startSessionCommand` below instead.
  */
 async function withRetry<T>(
-  fn: () => Promise<T>,
+  what: string,
+  fn: (attempt: number) => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await fn();
+      return await fn(attempt);
     } catch (err) {
       if (
         attempt >= RETRY_ATTEMPTS ||
@@ -157,9 +256,44 @@ async function withRetry<T>(
       ) {
         throw err;
       }
+      warnRetry(what, attempt, err);
       await sleep(RETRY_BASE_DELAY_MS * attempt);
     }
   }
+}
+
+/**
+ * The standard guard for one idempotent SDK request: wall-clock timeout
+ * (stalled connections surface as {@link RequestTimeoutError}) plus transient
+ * retry. Non-idempotent calls (`daytona.create`, command starts) must NOT go
+ * through this — see their call sites.
+ *
+ * `firstAttemptTimeoutMs` tiers the guard: attempt 1 gets the tight budget,
+ * retries get the full `timeoutMs`. For calls that are *usually* fast but
+ * *may* legitimately be slow (one-shot execs), this recovers from a stalled
+ * connection in seconds instead of waiting out the slow allowance, at the
+ * cost of re-running one legitimately-slow call.
+ */
+function rpc<T>(
+  what: string,
+  fn: () => Promise<T>,
+  opts?: {
+    timeoutMs?: number;
+    firstAttemptTimeoutMs?: number;
+    signal?: AbortSignal;
+  },
+): Promise<T> {
+  const timeoutMs = opts?.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  return withRetry(
+    what,
+    (attempt) =>
+      withTimeout(
+        what,
+        attempt === 1 ? (opts?.firstAttemptTimeoutMs ?? timeoutMs) : timeoutMs,
+        fn,
+      ),
+    opts?.signal,
+  );
 }
 
 export class DaytonaProvider implements RuntimeProvider {
@@ -180,7 +314,9 @@ export class DaytonaProvider implements RuntimeProvider {
     const cached = this.sandboxes.get(sandboxId);
     if (cached) return cached;
     try {
-      const sandbox = await withRetry(() => this.daytona.get(sandboxId));
+      const sandbox = await rpc(`sandbox lookup (${sandboxId})`, () =>
+        this.daytona.get(sandboxId),
+      );
       this.sandboxes.set(sandboxId, sandbox);
       return sandbox;
     } catch (err) {
@@ -192,8 +328,11 @@ export class DaytonaProvider implements RuntimeProvider {
     const start = performance.now();
     try {
       // Authenticated list call, timed (adapter-interfaces §2.2). One page
-      // suffices to prove credentials and reachability.
-      await this.daytona.list().next();
+      // suffices to prove credentials and reachability. Timeout without retry:
+      // a health check should report a stalled connection, not paper over it.
+      await withTimeout("health check", REQUEST_TIMEOUT_MS, () =>
+        this.daytona.list().next(),
+      );
     } catch (err) {
       throw toProviderError(err, "health check");
     }
@@ -203,27 +342,102 @@ export class DaytonaProvider implements RuntimeProvider {
   async create(opts: { runId: string }): Promise<RuntimeHandle> {
     try {
       const base = {
-        labels: { "agent-runner/run-id": opts.runId },
-        // Runs own their lifetime: the executor destroys the sandbox, so
-        // disable Daytona's default 15-minute auto-stop.
-        autoStopInterval: 0,
+        labels: { [RUN_ID_LABEL]: opts.runId },
+        // Runs own their lifetime: the executor destroys the sandbox.
+        // Auto-stop stays on as the orphan backstop (see AUTO_STOP_MINUTES).
+        autoStopInterval: AUTO_STOP_MINUTES,
       };
-      const sandbox = this.image
-        ? await this.daytona.create({ ...base, image: this.image })
-        : await this.daytona.create(base);
+      // The SDK waits for the sandbox to start with a default 60s budget,
+      // which Daytona intermittently exceeds (observed twice in a row in
+      // production); pass the wider allowance so a slow-but-healthy create
+      // does not fail the run. The wall-clock guard sits slightly above it so
+      // the SDK's own, more informative timeout error wins for genuinely slow
+      // creates and the guard only catches fully stalled connections.
+      const createOptions = { timeout: CREATE_TIMEOUT_SECONDS };
+      // Create is not idempotent, so no blanket transient retry: a retried
+      // create whose first request landed late would leak a second sandbox.
+      // Only pre-connection failures are retried (nothing was sent), and a
+      // stalled create fails the run — reclaimSandbox below (plus the label +
+      // auto-stop backstop) bounds the orphan's cost in the
+      // request-landed-late case.
+      let sandbox: Sandbox;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          sandbox = await withTimeout(
+            "sandbox create",
+            (CREATE_TIMEOUT_SECONDS + 15) * 1000,
+            () =>
+              this.image
+                ? this.daytona.create(
+                    { ...base, image: this.image },
+                    createOptions,
+                  )
+                : this.daytona.create(base, createOptions),
+          );
+          break;
+        } catch (err) {
+          if (attempt >= RETRY_ATTEMPTS || !isPreConnectionError(err)) {
+            throw err;
+          }
+          warnRetry("sandbox create", attempt, err);
+          await sleep(RETRY_BASE_DELAY_MS * attempt);
+        }
+      }
       this.sandboxes.set(sandbox.id, sandbox);
       // Empty, run-private workspace: the executor clones into its root.
-      const homeDir = await sandbox.getUserHomeDir();
+      const homeDir = await rpc("user home dir lookup", () =>
+        sandbox.getUserHomeDir(),
+      );
       const workspacePath = posix.join(
         homeDir ?? ".",
         "agent-runner",
         opts.runId,
       );
-      await sandbox.fs.createFolder(workspacePath, "755");
+      await rpc("workspace folder create", () =>
+        sandbox.fs.createFolder(workspacePath, "755"),
+      );
       const raw: DaytonaRuntimeRaw = { sandboxId: sandbox.id, workspacePath };
       return { id: sandbox.id, raw };
     } catch (err) {
+      // The sandbox may exist even though create failed (the request landed
+      // but the SDK gave up waiting, or a post-create step failed) — the
+      // executor never gets a handle to destroy, so reclaim it by label here.
+      await this.reclaimSandbox(opts.runId);
       throw toProviderError(err, "sandbox create");
+    }
+  }
+
+  /**
+   * Best-effort deletion of any sandbox carrying this run's label, for create
+   * failures where no handle ever reached the executor. Failures are only
+   * logged: the caller is already on an error path, and the auto-stop
+   * interval still bounds a sandbox this pass could not reach.
+   */
+  private async reclaimSandbox(runId: string): Promise<void> {
+    try {
+      // One wall-clock guard around the whole pass: this runs on an error
+      // path the run pipeline is waiting on, so a stalled list/delete must
+      // be abandoned, not waited out.
+      await withTimeout(
+        "orphan sandbox reclaim",
+        REQUEST_TIMEOUT_MS,
+        async () => {
+          const found = this.daytona.list({
+            labels: { [RUN_ID_LABEL]: runId },
+          });
+          for await (const sandbox of found) {
+            await this.daytona.delete(sandbox);
+            console.warn(
+              `[daytona] reclaimed orphan sandbox ${sandbox.id} after failed create of run ${runId}`,
+            );
+          }
+        },
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[daytona] orphan sandbox reclaim for run ${runId} failed (auto-stop still bounds it): ${message}`,
+      );
     }
   }
 
@@ -237,13 +451,15 @@ export class DaytonaProvider implements RuntimeProvider {
     this.sandboxes.delete(sandboxId);
     let sandbox: Sandbox;
     try {
-      sandbox = await this.daytona.get(sandboxId);
+      sandbox = await rpc(`sandbox lookup (${sandboxId})`, () =>
+        this.daytona.get(sandboxId),
+      );
     } catch (err) {
       if (err instanceof DaytonaNotFoundError) return;
       throw toProviderError(err, `sandbox lookup (${sandboxId})`);
     }
     try {
-      await this.daytona.delete(sandbox);
+      await rpc("sandbox delete", () => this.daytona.delete(sandbox));
     } catch (err) {
       if (err instanceof DaytonaNotFoundError) return;
       throw toProviderError(err, "sandbox delete");
@@ -265,14 +481,23 @@ export class DaytonaProvider implements RuntimeProvider {
     for (let attempt = 1; ; attempt++) {
       try {
         if (attempt > 1) {
-          const session = await sandbox.process.getSession(sessionId);
+          const session = await withTimeout(
+            "session lookup",
+            REQUEST_TIMEOUT_MS,
+            () => sandbox.process.getSession(sessionId),
+          );
           const existing = session.commands[0];
           if (existing) return existing.id;
         }
-        const started = await sandbox.process.executeSessionCommand(sessionId, {
-          command,
-          runAsync: true,
-        });
+        const started = await withTimeout(
+          "session command start",
+          REQUEST_TIMEOUT_MS,
+          () =>
+            sandbox.process.executeSessionCommand(sessionId, {
+              command,
+              runAsync: true,
+            }),
+        );
         return started.cmdId;
       } catch (err) {
         if (
@@ -282,6 +507,7 @@ export class DaytonaProvider implements RuntimeProvider {
         ) {
           throw err;
         }
+        warnRetry("session command start", attempt, err);
         await sleep(RETRY_BASE_DELAY_MS * attempt);
       }
     }
@@ -294,19 +520,25 @@ export class DaytonaProvider implements RuntimeProvider {
     if (opts.signal?.aborted) return { exitCode: ABORTED_EXIT_CODE };
 
     const sandbox = await this.sandbox(h);
+    if (opts.buffered) return this.execOneShot(sandbox, h, opts);
     const sessionId = `exec-${randomUUID()}`;
     let aborted = false;
     const onAbort = () => {
       aborted = true;
       // Deleting the session terminates the running command and closes the
       // log stream; destroy() handles the sandbox itself.
-      void sandbox.process.deleteSession(sessionId).catch(() => undefined);
+      void withTimeout("session delete", REQUEST_TIMEOUT_MS, () =>
+        sandbox.process.deleteSession(sessionId),
+      ).catch(() => undefined);
     };
 
     try {
-      await withRetry(
+      await rpc(
+        "session create",
         () => sandbox.process.createSession(sessionId),
-        opts.signal,
+        {
+          signal: opts.signal,
+        },
       );
       opts.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -318,42 +550,68 @@ export class DaytonaProvider implements RuntimeProvider {
       );
 
       // Streams until the command finishes (or the session is deleted). A
-      // transient drop mid-stream degrades to the exit-code poll below (the
-      // log tail is lost) rather than failing a command that is still running
-      // — re-opening the stream would replay it from the start.
-      try {
-        await sandbox.process.getSessionCommandLogs(
+      // transient drop mid-stream degrades to the exit-code poll (the log
+      // tail is lost) rather than failing a command that is still running —
+      // re-opening the stream would replay it from the start. The stream is
+      // legitimately long-lived, so it cannot carry the fixed request
+      // timeout; the exit-code loop below doubles as its stall watchdog.
+      // Mutated from the stream's continuations; a plain local would let TS
+      // narrow it across awaits without seeing those reassignments.
+      const stream = { open: true, error: undefined as Error | undefined };
+      const streaming = sandbox.process
+        .getSessionCommandLogs(
           sessionId,
           cmdId,
           (chunk) => opts.onOutput?.({ stream: "stdout", data: chunk }),
           (chunk) => opts.onOutput?.({ stream: "stderr", data: chunk }),
-        );
-      } catch (err) {
-        if (!isTransientNetworkError(err)) throw err;
-        opts.onOutput?.({
-          stream: "stderr",
-          data: "[agent-runner] log stream disconnected; waiting for the command to finish.\n",
+        )
+        .catch((err: unknown) => {
+          if (isTransientNetworkError(err)) {
+            opts.onOutput?.({
+              stream: "stderr",
+              data: "[agent-runner] log stream disconnected; waiting for the command to finish.\n",
+            });
+          } else {
+            stream.error = err instanceof Error ? err : new Error(String(err));
+          }
+        })
+        .finally(() => {
+          stream.open = false;
         });
-      }
+      // A function (not an inline check): flow analysis would otherwise
+      // narrow `stream.error` to `undefined` for the rest of the loop body,
+      // blind to the stream continuation's reassignment.
+      const rethrowStreamError = () => {
+        if (stream.error) throw stream.error;
+      };
 
-      if (aborted || opts.signal?.aborted) {
-        return { exitCode: ABORTED_EXIT_CODE };
-      }
-
-      // The stream can close a beat before the exit code is recorded — poll
-      // briefly rather than failing a finished command.
+      // Single wait loop: a slow exit-code poll while the stream is open (the
+      // stall watchdog — a stream whose command has finished but that never
+      // closes has silently stalled), converging to the fast poll once the
+      // stream ends, since the exit code can trail the stream by a beat.
       for (;;) {
-        const command = await withRetry(
-          () => sandbox.process.getSessionCommand(sessionId, cmdId),
-          opts.signal,
-        );
-        if (typeof command.exitCode === "number") {
-          return { exitCode: command.exitCode };
-        }
+        rethrowStreamError();
         if (aborted || opts.signal?.aborted) {
           return { exitCode: ABORTED_EXIT_CODE };
         }
-        await sleep(EXIT_CODE_POLL_MS);
+        const command = await rpc(
+          "session command status",
+          () => sandbox.process.getSessionCommand(sessionId, cmdId),
+          { signal: opts.signal },
+        );
+        if (typeof command.exitCode === "number") {
+          if (stream.open) {
+            // Command settled but the stream is still open: let a live stream
+            // flush its tail, then abandon a stalled one.
+            await Promise.race([streaming, sleep(STREAM_FLUSH_GRACE_MS)]);
+          }
+          rethrowStreamError();
+          return { exitCode: command.exitCode };
+        }
+        await Promise.race([
+          streaming,
+          sleep(stream.open ? STREAM_WATCH_POLL_MS : EXIT_CODE_POLL_MS),
+        ]);
       }
     } catch (err) {
       if (aborted || opts.signal?.aborted) {
@@ -363,7 +621,53 @@ export class DaytonaProvider implements RuntimeProvider {
       throw toProviderError(err, "exec");
     } finally {
       opts.signal?.removeEventListener("abort", onAbort);
-      await sandbox.process.deleteSession(sessionId).catch(() => undefined);
+      await withTimeout("session delete", REQUEST_TIMEOUT_MS, () =>
+        sandbox.process.deleteSession(sessionId),
+      ).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Buffered fast path (ExecOptions.buffered): the SDK's one-shot
+   * `executeCommand` is a single toolbox round-trip, where the session flow
+   * above costs five (create session, start command, exit-code poll, log
+   * stream, delete session) — measured ~2s vs ~5-6s per command. The request
+   * spans the command's whole runtime, so retries carry the slow timeout —
+   * but the first attempt gets the tight one: buffered commands are usually
+   * seconds, and a stalled connection (the observed proxy failure mode, seen
+   * eating the full 180s allowance in production) should cost ~30s, not
+   * 180s. A legitimately >30s command is killed once and re-run with the
+   * slow allowance; both the timeout-kill and the retry's re-run are what
+   * the `buffered` contract declares safe. The toolbox reports one combined
+   * output with no
+   * stdout/stderr split, surfaced as a single stdout chunk (also part of the
+   * contract).
+   */
+  private async execOneShot(
+    sandbox: Sandbox,
+    h: RuntimeHandle,
+    opts: ExecOptions,
+  ): Promise<ExecResult> {
+    try {
+      const response = await rpc(
+        "one-shot exec",
+        () =>
+          sandbox.process.executeCommand(
+            buildShellCommand(daytonaRaw(h).workspacePath, opts),
+          ),
+        {
+          timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+          firstAttemptTimeoutMs: REQUEST_TIMEOUT_MS,
+          signal: opts.signal,
+        },
+      );
+      if (response.result) {
+        opts.onOutput?.({ stream: "stdout", data: response.result });
+      }
+      return { exitCode: response.exitCode };
+    } catch (err) {
+      if (opts.signal?.aborted) return { exitCode: ABORTED_EXIT_CODE };
+      throw toProviderError(err, "exec");
     }
   }
 
@@ -384,13 +688,26 @@ export class DaytonaProvider implements RuntimeProvider {
     const parent = posix.dirname(target);
     if (parent !== workspacePath) {
       try {
-        await sandbox.fs.createFolder(parent, "755");
+        await withTimeout("parent folder create", REQUEST_TIMEOUT_MS, () =>
+          sandbox.fs.createFolder(parent, "755"),
+        );
       } catch {
         // Deliberately ignored; uploadFile is the authoritative failure point.
       }
     }
     try {
-      await sandbox.fs.uploadFile(bytes, target);
+      // Tiered like execOneShot: transfers are usually small and fast, and a
+      // stalled proxy connection should cost ~30s, not the big-file
+      // allowance; a legitimately slow transfer is killed once and retried
+      // with the full budget (uploads/downloads are idempotent).
+      await rpc(
+        `upload of "${dest}"`,
+        () => sandbox.fs.uploadFile(bytes, target),
+        {
+          timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+          firstAttemptTimeoutMs: REQUEST_TIMEOUT_MS,
+        },
+      );
     } catch (err) {
       throw toProviderError(err, `upload of "${dest}"`);
     }
@@ -399,8 +716,16 @@ export class DaytonaProvider implements RuntimeProvider {
   async downloadFile(h: RuntimeHandle, src: string): Promise<Buffer> {
     const sandbox = await this.sandbox(h);
     try {
-      return await sandbox.fs.downloadFile(
-        resolveWithin(daytonaRaw(h).workspacePath, src),
+      const target = resolveWithin(daytonaRaw(h).workspacePath, src);
+      // Tiered like uploadFile: stall recovery in ~30s, retries carry the
+      // big-file allowance.
+      return await rpc(
+        `download of "${src}"`,
+        () => sandbox.fs.downloadFile(target),
+        {
+          timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+          firstAttemptTimeoutMs: REQUEST_TIMEOUT_MS,
+        },
       );
     } catch (err) {
       throw toProviderError(err, `download of "${src}"`);
@@ -435,7 +760,9 @@ export class DaytonaProvider implements RuntimeProvider {
       ...opts.paths,
     ];
     // No signal: collection runs after cancel/timeout too (run-lifecycle §3.4).
-    const result = await this.exec(h, { command });
+    // Buffered: tar is idempotent and needs no live output, so it takes the
+    // one-shot path instead of a full exec session.
+    const result = await this.exec(h, { command, buffered: true });
     if (result.exitCode !== 0 && result.exitCode !== 1) {
       throw new ProviderError(
         `Daytona workspace archive failed: tar exited with ${result.exitCode}.`,
@@ -445,8 +772,18 @@ export class DaytonaProvider implements RuntimeProvider {
     const sandbox = await this.sandbox(h);
     try {
       // Raw SDK download: the archive is deliberately outside the workspace,
-      // so the workspace-scoped downloadFile guard must not apply.
-      return await withRetry(() => sandbox.fs.downloadFile(archivePath));
+      // so the workspace-scoped downloadFile guard must not apply. Tiered
+      // timeout: the archive is usually tiny, and this sits on the
+      // latency-critical "run finished → artifacts visible" path — a stalled
+      // connection here was observed eating the full 180s allowance.
+      return await rpc(
+        "download of workspace archive",
+        () => sandbox.fs.downloadFile(archivePath),
+        {
+          timeoutMs: SLOW_REQUEST_TIMEOUT_MS,
+          firstAttemptTimeoutMs: REQUEST_TIMEOUT_MS,
+        },
+      );
     } catch (err) {
       throw toProviderError(err, `download of workspace archive`);
     }
@@ -463,8 +800,9 @@ export class DaytonaProvider implements RuntimeProvider {
     const excludeDirs = new Set(opts?.excludeDirs ?? []);
     const out: string[] = [];
     const walk = async (relDir: string): Promise<void> => {
-      const entries = await sandbox.fs.listFiles(
-        resolveWithin(workspacePath, relDir),
+      const target = resolveWithin(workspacePath, relDir);
+      const entries = await rpc(`file listing under "${relDir}"`, () =>
+        sandbox.fs.listFiles(target),
       );
       for (const entry of entries) {
         const relPath = posix.join(relDir, entry.name);
@@ -488,7 +826,9 @@ export class DaytonaProvider implements RuntimeProvider {
   async getPreviewUrl(h: RuntimeHandle, port: number): Promise<string> {
     const sandbox = await this.sandbox(h);
     try {
-      const link = await sandbox.getPreviewLink(port);
+      const link = await rpc(`preview link for port ${port}`, () =>
+        sandbox.getPreviewLink(port),
+      );
       return link.url;
     } catch (err) {
       throw toProviderError(err, `preview link for port ${port}`);

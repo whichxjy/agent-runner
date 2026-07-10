@@ -7,6 +7,9 @@
     <style>
       /* Design tokens — docs/design/ui.md §2 */
       :root {
+        /* Render native form controls (select popups, scrollbars) in the
+           browser's dark variant so they match the dark theme. */
+        color-scheme: dark;
         --canvas: #121212;
         --surface-1: #1a1a1a;
         --surface-2: #282828;
@@ -84,13 +87,39 @@
       }
 
       .brand {
-        font-size: 18px;
-        font-weight: 700;
-        letter-spacing: -0.03em;
-        padding: 4px 12px 16px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 12px 18px;
       }
-      .brand .dot {
-        color: var(--accent);
+      .brand-mark {
+        flex: none;
+        width: 28px;
+        height: 28px;
+        border-radius: 8px;
+        background: linear-gradient(135deg, var(--accent-hover), var(--accent));
+        box-shadow: 0 0 14px rgba(29, 185, 84, 0.35);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .brand-mark svg {
+        display: block;
+        margin-left: 1px; /* optically center the triangle */
+      }
+      .brand-name {
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        line-height: 1.2;
+      }
+      .brand-sub {
+        display: block;
+        font-size: 10px;
+        font-weight: 500;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--ink-muted);
       }
       .nav-btn {
         display: block;
@@ -376,8 +405,7 @@
 
       /* ── Forms ────────────────────────────────────────────────── */
       input,
-      textarea,
-      select {
+      textarea {
         font: inherit;
         color: var(--ink);
         background: var(--surface-3);
@@ -385,6 +413,81 @@
         border-radius: 4px;
         padding: 6px 10px;
         width: 100%;
+      }
+
+      /* ── Custom select ────────────────────────────────────────── */
+      /* Native <select> popups are drawn by the OS and can't be themed
+         (Safari always uses the system menu), so options render in an
+         in-page listbox styled with the design tokens. */
+      .select {
+        position: relative;
+        width: 100%;
+      }
+      .select-btn {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        font: inherit;
+        color: var(--ink);
+        background: var(--surface-3);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 6px 10px;
+        cursor: pointer;
+        text-align: left;
+      }
+      .select-btn .chev {
+        flex: none;
+        color: var(--ink-muted);
+        transition: transform 0.15s;
+      }
+      .select.open .select-btn .chev {
+        transform: rotate(180deg);
+      }
+      .select-menu {
+        position: absolute;
+        top: calc(100% + 4px);
+        left: 0;
+        right: 0;
+        z-index: 30;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 4px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+        max-height: 240px;
+        overflow-y: auto;
+      }
+      .select-menu[hidden] {
+        display: none;
+      }
+      .select-opt {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        border: 0;
+        background: none;
+        color: var(--ink);
+        font: inherit;
+        padding: 6px 10px;
+        border-radius: 5px;
+        cursor: pointer;
+        text-align: left;
+        white-space: nowrap;
+      }
+      .select-opt:hover,
+      .select-opt:focus-visible {
+        background: var(--surface-3);
+        outline: none;
+      }
+      .select-opt .check {
+        flex: none;
+        color: var(--accent);
+        font-weight: 700;
       }
       textarea {
         resize: vertical;
@@ -540,6 +643,9 @@
         padding: 12px 0;
         max-height: 420px;
         overflow-y: auto;
+        /* Reserve the scrollbar track up front so the content width doesn't
+           jump the moment the log grows past the panel height. */
+        scrollbar-gutter: stable;
         font-family: var(--font-mono);
         font-size: 12px;
         line-height: 1.6;
@@ -558,11 +664,18 @@
         user-select: none;
       }
       .log-line.stderr .content {
-        color: var(--error);
+        color: var(--warn);
       }
       .log-line.system .content {
         color: var(--ink-muted);
         font-style: italic;
+      }
+      /* Agent answer: accent bar + tint; 11px padding keeps the gutter aligned
+         with the 14px padding of untinted lines despite the 3px border. */
+      .log-line.agent {
+        background: rgba(29, 185, 84, 0.08);
+        border-left: 3px solid var(--accent);
+        padding-left: 11px;
       }
 
       .artifact-row,
@@ -893,7 +1006,20 @@
   <body>
     <div id="app">
       <aside id="sidebar">
-        <div class="brand">Agent<span class="dot">·</span>Runner</div>
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 12 12">
+              <path
+                d="M3.6 2.1v7.8c0 .5.55.8.97.53l6.1-3.9a.63.63 0 0 0 0-1.06l-6.1-3.9a.63.63 0 0 0-.97.53Z"
+                fill="var(--on-accent)"
+              />
+            </svg>
+          </span>
+          <span class="brand-name">
+            Agent Runner
+            <span class="brand-sub">Sandbox runs</span>
+          </span>
+        </div>
         <button class="nav-btn active" data-view="runs">Runs</button>
         <button class="nav-btn" data-view="audit">Audit</button>
         <button class="nav-btn" data-view="providers">Runtime providers</button>
@@ -946,9 +1072,7 @@
               <div class="field-row">
                 <div class="field">
                   <label for="f-agent">Agent type</label>
-                  <select id="f-agent" required>
-                    <option value="claude-code">claude-code</option>
-                  </select>
+                  <div id="f-agent"></div>
                   <div class="hint">
                     `stub` is the built-in credential-free demo agent — use it
                     to try the full flow without any API key.
@@ -956,9 +1080,7 @@
                 </div>
                 <div class="field">
                   <label for="f-provider">Runtime provider</label>
-                  <select id="f-provider" required>
-                    <option value="local">local</option>
-                  </select>
+                  <div id="f-provider"></div>
                 </div>
               </div>
               <div class="field">
@@ -974,7 +1096,7 @@ Write a static web page (index.html) that introduces this repository.</textarea>
                 <label for="f-env">Env vars (plain, non-secret)</label>
                 <textarea id="f-env" spellcheck="false">
 ANTHROPIC_BASE_URL=https://api.deepseek.com/anthropic
-ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
+ANTHROPIC_MODEL=deepseek-v4-flash</textarea>
                 <div class="hint">
                   .env format — one KEY=VALUE per line; blank lines, #-comments,
                   and a leading `export ` are ignored. For sensitive values use
@@ -1043,9 +1165,7 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
           <div class="provider-test">
             <div class="field" style="margin: 0; flex: 1">
               <label for="p-name">Runtime provider</label>
-              <select id="p-name">
-                <option value="local">local</option>
-              </select>
+              <div id="p-name"></div>
             </div>
             <button id="p-test-btn" class="btn btn-accent">Test</button>
           </div>
@@ -1101,6 +1221,9 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
         // Per-file diff sections currently expanded in the Changes viewer
         // (files default to collapsed; this tracks the ones the user opened).
         expandedDiffs: new Set(),
+        // Deploy-target choice in the detail form. Kept on state so periodic
+        // re-renders don't reset the select back to the first option.
+        deployTargetSel: null,
         tick: 0,
         // Fallbacks until GET /meta answers.
         meta: {
@@ -1251,6 +1374,10 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
           run: null,
           logCursor: 0,
           logsHtml: [],
+          // How many logsHtml entries are already in the #log-panel DOM;
+          // renderDetail appends only the tail (see the persistent-shell
+          // comment there).
+          logsRendered: 0,
           artifacts: null,
           // Raw changes.patch text: null = not fetched yet, "" = none/failed.
           patch: null,
@@ -1396,7 +1523,7 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
         const fileRow = (a, label) => `
           <div class="artifact-row">
             <span class="path">${esc(label)}</span>
-            <span class="size">${fmtBytes(a.size)} · ${esc(a.contentType)}</span>
+            <span class="size">${fmtBytes(a.size)}</span>
             <button class="btn btn-outline btn-small" data-download="${esc(a.path)}">Download</button>
           </div>`;
 
@@ -1509,6 +1636,17 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
         return summary + body;
       }
 
+      // Assign a container's innerHTML only when the markup actually changed,
+      // compared against the last string assigned (innerHTML doesn't
+      // round-trip exactly, so reading it back is unreliable). Returns true
+      // when the DOM was rebuilt, i.e. event listeners need rebinding.
+      function setHtml(el, html) {
+        if (el.__html === html) return false;
+        el.__html = html;
+        el.innerHTML = html;
+        return true;
+      }
+
       function renderDetail() {
         const d = state.detail;
         if (!d || !d.run) return;
@@ -1525,14 +1663,54 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
         // section so "succeeded + empty" is never mistaken for "no output".
         const collecting =
           !live && !d.collectionDone && (d.artifacts || []).length === 0;
+
+        // Persistent shell: rebuilding #log-panel on every poll destroys and
+        // recreates its scrollbar (a visible flash with overlay scrollbars)
+        // and loses the scroll position. The pane is split into head / logs /
+        // rest; the log panel is created once per run and only appended to.
+        const pane = $("#detail-pane");
+        if (!$("#log-panel")) {
+          pane.innerHTML = `
+            <div id="detail-head"></div>
+            <div class="section">
+              <h2 id="log-heading"></h2>
+              <div id="log-panel"></div>
+            </div>
+            <div id="detail-rest"></div>`;
+          d.logsRendered = 0;
+        }
+
+        setHtml(
+          $("#log-heading"),
+          `Logs ${live ? '<span class="live-dot" title="polling"></span>' : ""}`,
+        );
         const logPanel = $("#log-panel");
-        const stick =
-          logPanel &&
-          logPanel.scrollHeight - logPanel.scrollTop - logPanel.clientHeight <
-            40;
-        // Re-rendering replaces #log-panel, resetting its scroll to the top;
-        // remember the position so a reader mid-log isn't yanked back up.
-        const prevScrollTop = logPanel ? logPanel.scrollTop : 0;
+        if (d.logsHtml.length === 0) {
+          setHtml(
+            logPanel,
+            `<div class="empty">No log entries${live ? " yet" : ""}.</div>`,
+          );
+        } else if (d.logsRendered < d.logsHtml.length) {
+          const first = d.logsRendered === 0;
+          if (first) logPanel.innerHTML = ""; // drop the empty placeholder
+          // Follow the tail only when the reader is already at (or near) the
+          // bottom; otherwise leave their scroll position alone.
+          const stick =
+            first ||
+            logPanel.scrollHeight - logPanel.scrollTop - logPanel.clientHeight <
+              40;
+          logPanel.insertAdjacentHTML(
+            "beforeend",
+            d.logsHtml.slice(d.logsRendered).join(""),
+          );
+          d.logsRendered = d.logsHtml.length;
+          if (stick) logPanel.scrollTop = logPanel.scrollHeight;
+        }
+
+        // Head/rest rebuild their DOM, which would slam an open select menu
+        // shut mid-interaction — skip them; the next poll (or the menu
+        // closing) catches the pane up. The logs above still update.
+        if ($("#detail-pane .select.open")) return;
 
         // Newest first: entries are in creation order (tracked via push), so
         // reverse for display without touching the stored order.
@@ -1564,7 +1742,7 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
           })
           .join("");
 
-        $("#detail-pane").innerHTML = `
+        const headHtml = `
           <div class="detail-title">
             <h1>${esc(r.id)}</h1>
             ${badge(r.status)}
@@ -1595,16 +1773,9 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
           <div class="action-row">
             ${CANCELLABLE.includes(r.status) ? `<button class="btn btn-outline" id="cancel-run-btn">Cancel</button>` : ""}
           </div>
+        `;
 
-          <div class="section">
-            <h2>Logs ${live ? '<span class="live-dot" title="polling"></span>' : ""}</h2>
-            <div id="log-panel">${
-              d.logsHtml.length
-                ? d.logsHtml.join("")
-                : `<div class="empty">No log entries${live ? " yet" : ""}.</div>`
-            }</div>
-          </div>
-
+        const restHtml = `
           ${
             d.patch
               ? `<div class="section">
@@ -1636,11 +1807,7 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
                 ? `<div class="deploy-form">
                     <div class="field">
                       <label for="d-target">Deploy target</label>
-                      <select id="d-target">${state.meta.deployTargets
-                        .map(
-                          (t) => `<option value="${esc(t)}">${esc(t)}</option>`,
-                        )
-                        .join("")}</select>
+                      <div id="d-target"></div>
                     </div>
                     <button class="btn btn-accent" id="deploy-btn">Deploy</button>
                   </div>`
@@ -1650,26 +1817,40 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
           </div>
         `;
 
-        const panel = $("#log-panel");
-        if (panel && (stick || !logPanel)) panel.scrollTop = panel.scrollHeight;
-        else if (panel) panel.scrollTop = prevScrollTop;
+        // Head and rest only touch the DOM (and rebind listeners) when their
+        // markup actually changed, so idle polls leave the pane untouched.
+        if (setHtml($("#detail-head"), headHtml)) {
+          const cancelBtn = $("#cancel-run-btn");
+          if (cancelBtn)
+            cancelBtn.addEventListener("click", () => cancelRun(r.id));
+        }
 
-        const cancelBtn = $("#cancel-run-btn");
-        if (cancelBtn)
-          cancelBtn.addEventListener("click", () => cancelRun(r.id));
+        const rest = $("#detail-rest");
+        if (!setHtml(rest, restHtml)) return;
+        const targetSel = $("#d-target");
+        if (targetSel) {
+          initSelect(
+            targetSel,
+            state.meta.deployTargets,
+            state.deployTargetSel,
+          );
+          targetSel.addEventListener("change", () => {
+            state.deployTargetSel = targetSel.value;
+          });
+        }
         const deployBtn = $("#deploy-btn");
         if (deployBtn)
           deployBtn.addEventListener("click", () =>
             createDeployment(r.id, $("#d-target").value.trim()),
           );
-        document
+        rest
           .querySelectorAll("[data-download]")
           .forEach((btn) =>
             btn.addEventListener("click", () =>
               downloadArtifact(r.id, btn.dataset.download).catch(toast),
             ),
           );
-        document.querySelectorAll("[data-dir]").forEach((btn) =>
+        rest.querySelectorAll("[data-dir]").forEach((btn) =>
           btn.addEventListener("click", () => {
             const dir = btn.dataset.dir;
             if (state.expandedDirs.has(dir)) state.expandedDirs.delete(dir);
@@ -1677,7 +1858,7 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
             renderDetail();
           }),
         );
-        document.querySelectorAll("[data-diff]").forEach((btn) =>
+        rest.querySelectorAll("[data-diff]").forEach((btn) =>
           btn.addEventListener("click", () => {
             const name = btn.dataset.diff;
             if (state.expandedDiffs.has(name)) state.expandedDiffs.delete(name);
@@ -1813,23 +1994,129 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
         if (id) cancelRun(id);
       });
 
-      // ── Capability discovery (GET /meta → selects) ────────────
-      function fillSelect(select, options, preferred) {
-        select.innerHTML = options
-          .map((o) => `<option value="${esc(o)}">${esc(o)}</option>`)
-          .join("");
-        // Runs once at load, before any user interaction, so the pre-existing
-        // value is just the static placeholder — always apply `preferred`.
-        if (preferred && options.includes(preferred)) select.value = preferred;
+      // ── Custom select component ───────────────────────────────
+      // Replaces native <select> (whose popup is OS-drawn and unthemeable —
+      // see the .select CSS note). The container div mirrors the native
+      // surface the rest of the code relies on: a `value` property and a
+      // `change` event. Re-initializing an existing container (e.g. when
+      // /meta answers, or on a detail re-render) is safe.
+      function closeSelect(el) {
+        el.classList.remove("open");
+        const btn = el.querySelector(".select-btn");
+        const menu = el.querySelector(".select-menu");
+        if (btn) btn.setAttribute("aria-expanded", "false");
+        if (menu) menu.hidden = true;
+      }
+      // Close any open menu on an outside click (option/button clicks are
+      // inside the container and unaffected).
+      document.addEventListener("click", (e) => {
+        document.querySelectorAll(".select.open").forEach((s) => {
+          if (!s.contains(e.target)) closeSelect(s);
+        });
+      });
+
+      function initSelect(el, options, preferred) {
+        let current =
+          preferred && options.includes(preferred)
+            ? preferred
+            : (options[0] ?? "");
+        el.classList.add("select");
+        el.innerHTML = `
+          <button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false">
+            <span class="select-label"></span>
+            <svg class="chev" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          </button>
+          <div class="select-menu" role="listbox" hidden></div>`;
+        const btn = el.querySelector(".select-btn");
+        const label = el.querySelector(".select-label");
+        const menu = el.querySelector(".select-menu");
+        const fieldLabel = el.id
+          ? document.querySelector(`label[for="${el.id}"]`)
+          : null;
+        if (fieldLabel)
+          btn.setAttribute("aria-label", fieldLabel.textContent.trim());
+
+        const render = () => {
+          label.textContent = current;
+          menu.innerHTML = options
+            .map(
+              (o) =>
+                `<button type="button" class="select-opt" role="option" aria-selected="${o === current}" data-value="${esc(o)}">${esc(o)}${o === current ? '<span class="check">✓</span>' : ""}</button>`,
+            )
+            .join("");
+        };
+        render();
+
+        // Mirror the native element's `value` property so callers can keep
+        // reading/writing `$("#...").value`. Configurable so re-init works.
+        Object.defineProperty(el, "value", {
+          configurable: true,
+          get: () => current,
+          set: (v) => {
+            if (options.includes(v)) {
+              current = v;
+              render();
+            }
+          },
+        });
+
+        const open = () => {
+          el.classList.add("open");
+          menu.hidden = false;
+          btn.setAttribute("aria-expanded", "true");
+          const act =
+            menu.querySelector('[aria-selected="true"]') ||
+            menu.querySelector(".select-opt");
+          if (act) act.focus();
+        };
+        btn.addEventListener("click", () => {
+          if (el.classList.contains("open")) closeSelect(el);
+          else open();
+        });
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            if (menu.hidden) open();
+          }
+        });
+        menu.addEventListener("keydown", (e) => {
+          const opts = [...menu.querySelectorAll(".select-opt")];
+          const i = opts.indexOf(document.activeElement);
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            (opts[i + 1] || opts[0]).focus();
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            (opts[i - 1] || opts[opts.length - 1]).focus();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            closeSelect(el);
+            btn.focus();
+          }
+        });
+        menu.addEventListener("click", (e) => {
+          const opt = e.target.closest(".select-opt");
+          if (!opt) return;
+          current = opt.dataset.value;
+          render();
+          closeSelect(el);
+          btn.focus();
+          el.dispatchEvent(new Event("change"));
+        });
+        // Tab-away (or any focus leaving the component) closes the menu.
+        el.addEventListener("focusout", (e) => {
+          if (!el.contains(e.relatedTarget)) closeSelect(el);
+        });
       }
 
+      // ── Capability discovery (GET /meta → selects) ────────────
       async function loadMeta() {
         try {
           state.meta = await api("/meta");
         } catch {
           /* fall back to the defaults below */
         }
-        fillSelect($("#f-agent"), state.meta.agentTypes, "claude-code");
+        initSelect($("#f-agent"), state.meta.agentTypes, "claude-code");
         // Prefer daytona (real remote provider) over local when available.
         const providers = [...state.meta.providers].sort(
           (a, b) => (b === "daytona") - (a === "daytona"),
@@ -1837,8 +2124,8 @@ ANTHROPIC_MODEL=deepseek-v4-pro</textarea>
         const preferredProvider = providers.includes("daytona")
           ? "daytona"
           : "local";
-        fillSelect($("#f-provider"), providers, preferredProvider);
-        fillSelect($("#p-name"), providers, preferredProvider);
+        initSelect($("#f-provider"), providers, preferredProvider);
+        initSelect($("#p-name"), providers, preferredProvider);
         $("#f-timeout").placeholder = state.meta.defaults.timeoutSeconds;
       }
 

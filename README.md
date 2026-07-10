@@ -150,8 +150,8 @@ Four layers; dependencies point downward only (full design in [`docs/design/`](d
 ```
 API (Fastify)          routes · tenancy hook · validation · error envelope
   └─ Core              RunService · Worker · state machine · executor ·
-                       secrets/redaction · artifact collection · audit ·
-                       DeploymentService
+       │               secrets/redaction · artifact collection · audit ·
+       │               DeploymentService
        ├─ Adapters     RuntimeProvider (local, daytona)
        │               DeployAdapter  (local, cloudflare-pages)
        └─ Storage      Drizzle/SQLite repositories + filesystem artifact store
@@ -217,8 +217,10 @@ signal}) · uploadFile · downloadFile · listFiles · getPreviewUrl? (optional)
 Only agents that run out of the box are built in. Adding `codex`, `hermes`, or any other CLI agent needs no code change — set `AGENT_TEMPLATES_JSON` (validated at startup, merged onto the built-ins; an existing key replaces that built-in):
 
 ```bash
-AGENT_TEMPLATES_JSON='{"codex":{"command":["codex","run","{{PROMPT}}"],"setupCommands":[["npm","install","@openai/codex"]]}}'
+AGENT_TEMPLATES_JSON='{"codex":{"command":[".agent-runner/codex-cli/node_modules/.bin/codex","exec","--dangerously-bypass-approvals-and-sandbox","{{PROMPT}}"],"setupCommands":[["npm","install","--prefix",".agent-runner/codex-cli","@openai/codex"]]}}'
 ```
+
+The same conventions as the built-in `claude-code` template apply: install the CLI under `.agent-runner/` (via `npm --prefix`) so the workspace filter keeps the install out of the agent's diff and artifacts, and invoke the installed binary by path — a bare local `npm install` would leave it off `PATH`. `codex exec` is the CLI's non-interactive mode; `--dangerously-bypass-approvals-and-sandbox` is its analogue of `--dangerously-skip-permissions`, acceptable because the runtime is already a disposable per-run sandbox. Credentials (e.g. `OPENAI_API_KEY`) come from the run's `secretRefs`, never from the template.
 
 …or bake the CLI into a provider image via `DAYTONA_IMAGE` and skip `setupCommands` entirely (e.g. `{"hermes":{"command":["hermes","run","{{PROMPT}}"]}}`).
 
@@ -253,6 +255,7 @@ AGENT_TEMPLATES_JSON='{"codex":{"command":["codex","run","{{PROMPT}}"],"setupCom
 - **No rate limiting / quotas / per-tenant concurrency caps.**
 - **Agent CLI installs run per-run** for the `claude-code` template (an `npm install` during provisioning, confined to `.agent-runner/` and excluded from artifacts/diffs); a baked provider image (`DAYTONA_IMAGE`) would eliminate the per-run install cost.
 - **Observability** is limited to audit + logs; no metrics/tracing.
+- **No automatic pull request creation.** Run results are exposed as diffs/artifacts only; pushing a branch and opening a PR against the source repo (e.g. via the GitHub API) is left to the caller.
 
 ## AI assistance
 

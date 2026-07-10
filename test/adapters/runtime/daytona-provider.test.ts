@@ -19,6 +19,11 @@ const fake = vi.hoisted(() => {
   const state = {
     sandboxIds: new Set<string>(),
     createParams: [] as unknown[],
+    createOptions: [] as unknown[],
+    labelsById: new Map<string, Record<string, string>>(),
+    /** When set, the next create registers the sandbox (the request landed)
+     *  but rejects with this error — the SDK-gave-up-waiting case. */
+    createError: undefined as Error | undefined,
     sessions: new Map<string, Map<string, FakeSessionCommand>>(),
     nextExec: {
       exitCode: 0 as number | undefined,
@@ -34,6 +39,8 @@ const fake = vi.hoisted(() => {
     deletedSessions: [] as string[],
     /** Command lines handed to executeSessionCommand, in order. */
     executedCommands: [] as string[],
+    /** Command lines handed to the one-shot executeCommand, in order. */
+    oneShotCommands: [] as string[],
     createdFolders: [] as { path: string; mode: string }[],
   };
   return state;
@@ -44,6 +51,16 @@ vi.mock("@daytona/sdk", () => {
   class DaytonaNotFoundError extends DaytonaError {}
 
   class FakeProcess {
+    executeCommand(
+      command: string,
+    ): Promise<{ exitCode: number; result: string }> {
+      fake.oneShotCommands.push(command);
+      // The real toolbox reports one combined output stream.
+      return Promise.resolve({
+        exitCode: fake.nextExec.exitCode ?? 0,
+        result: fake.nextExec.stdout + fake.nextExec.stderr,
+      });
+    }
     createSession(sessionId: string): Promise<void> {
       fake.sessions.set(sessionId, new Map());
       return Promise.resolve();
@@ -129,10 +146,18 @@ vi.mock("@daytona/sdk", () => {
 
   class Daytona {
     constructor(readonly config: { apiKey: string }) {}
-    create(params?: unknown): Promise<FakeSandbox> {
+    create(params?: unknown, options?: unknown): Promise<FakeSandbox> {
       fake.createParams.push(params);
+      fake.createOptions.push(options);
       const id = `sb-${fake.sandboxIds.size + 1}`;
       fake.sandboxIds.add(id);
+      const labels = (params as { labels?: Record<string, string> })?.labels;
+      if (labels) fake.labelsById.set(id, labels);
+      if (fake.createError) {
+        const err = fake.createError;
+        fake.createError = undefined;
+        return Promise.reject(err);
+      }
       return Promise.resolve(new FakeSandbox(id));
     }
     get(id: string): Promise<FakeSandbox> {
@@ -147,9 +172,18 @@ vi.mock("@daytona/sdk", () => {
       }
       return Promise.resolve();
     }
-    list(): AsyncIterableIterator<FakeSandbox> {
+    list(query?: {
+      labels?: Record<string, string>;
+    }): AsyncIterableIterator<FakeSandbox> {
       fake.listCalls += 1;
-      const items = [...fake.sandboxIds].map((id) => new FakeSandbox(id));
+      const items = [...fake.sandboxIds]
+        .filter((id) => {
+          const want = query?.labels;
+          if (!want) return true;
+          const have = fake.labelsById.get(id) ?? {};
+          return Object.entries(want).every(([k, v]) => have[k] === v);
+        })
+        .map((id) => new FakeSandbox(id));
       return items[
         Symbol.iterator
       ]() as unknown as AsyncIterableIterator<FakeSandbox>;
@@ -170,6 +204,9 @@ function newProvider(image?: string): DaytonaProvider {
 beforeEach(() => {
   fake.sandboxIds.clear();
   fake.createParams.length = 0;
+  fake.createOptions.length = 0;
+  fake.labelsById.clear();
+  fake.createError = undefined;
   fake.sessions.clear();
   fake.nextExec = { exitCode: 0, stdout: "", stderr: "" };
   fake.whileStreaming = undefined;
@@ -179,6 +216,7 @@ beforeEach(() => {
   fake.listCalls = 0;
   fake.deletedSessions.length = 0;
   fake.executedCommands.length = 0;
+  fake.oneShotCommands.length = 0;
   fake.createdFolders.length = 0;
 });
 
@@ -193,16 +231,32 @@ describe("DaytonaProvider", () => {
     expect(fake.listCalls).toBe(1);
   });
 
-  it("creates a sandbox with a run label and no auto-stop", async () => {
+  it("creates a sandbox with a run label and the auto-stop backstop", async () => {
     const h = await newProvider().create({ runId: "run_1" });
     expect(h.id).toBe("sb-1");
     expect(fake.createParams[0]).toMatchObject({
       labels: { "agent-runner/run-id": "run_1" },
-      autoStopInterval: 0,
+      autoStopInterval: 120,
     });
     expect(fake.createParams[0]).not.toHaveProperty("image");
+    // The SDK's default 60s create-and-start budget is intermittently
+    // exceeded by Daytona; the provider passes the wider allowance.
+    expect(fake.createOptions[0]).toEqual({ timeout: 180 });
     // A run-private, empty workspace is provisioned for the executor's clone.
     expect(fake.createdFolders).toEqual([{ path: WORKSPACE, mode: "755" }]);
+  });
+
+  it("reclaims the labeled sandbox when create fails after landing", async () => {
+    // The request landed (a sandbox exists, carrying the run label) but the
+    // SDK gave up waiting — without reclaim the sandbox would leak with no
+    // handle for the executor to destroy.
+    fake.createError = new Error(
+      "Failed to create and start sandbox within 60 seconds. Operation timed out.",
+    );
+    await expect(
+      newProvider().create({ runId: "run_1" }),
+    ).rejects.toMatchObject({ code: "PROVIDER_ERROR" });
+    expect(fake.sandboxIds.size).toBe(0);
   });
 
   it("passes the operator-configured image through to create", async () => {
@@ -253,6 +307,41 @@ describe("DaytonaProvider", () => {
     );
     // The per-exec session never leaks.
     expect(fake.sessions.size).toBe(0);
+  });
+
+  it("buffered exec takes the one-shot path with no session round-trips", async () => {
+    const provider = newProvider();
+    const h = await provider.create({ runId: "run_1" });
+    fake.nextExec = { exitCode: 0, stdout: "combined ", stderr: "output" };
+
+    const chunks: string[] = [];
+    const result = await provider.exec(h, {
+      command: ["git", "diff"],
+      buffered: true,
+      onOutput: (c) => chunks.push(`${c.stream}:${c.data}`),
+    });
+
+    expect(result.exitCode).toBe(0);
+    // The toolbox's single combined output arrives as one stdout chunk.
+    expect(chunks).toEqual(["stdout:combined output"]);
+    expect(fake.oneShotCommands).toEqual([
+      `cd '${WORKSPACE}' && 'git' 'diff' < /dev/null`,
+    ]);
+    // No session was created (or leaked) for the one-shot command.
+    expect(fake.executedCommands).toEqual([]);
+    expect(fake.deletedSessions).toEqual([]);
+    expect(fake.sessions.size).toBe(0);
+  });
+
+  it("buffered exec surfaces a non-zero exit code", async () => {
+    const provider = newProvider();
+    const h = await provider.create({ runId: "run_1" });
+    fake.nextExec = { exitCode: 4, stdout: "", stderr: "" };
+    const result = await provider.exec(h, {
+      command: ["false"],
+      buffered: true,
+    });
+    expect(result.exitCode).toBe(4);
   });
 
   it("surfaces a non-zero exit code", async () => {
@@ -345,10 +434,12 @@ describe("DaytonaProvider", () => {
 
     expect(archive.toString()).toBe("tgz-bytes");
     // One composed tar command, rooted at the workspace, archiving to the
-    // sibling path (outside the workspace so it cannot include itself).
-    expect(fake.executedCommands).toEqual([
+    // sibling path (outside the workspace so it cannot include itself). It
+    // runs through the buffered one-shot API, not an exec session.
+    expect(fake.oneShotCommands).toEqual([
       `cd '${WORKSPACE}' && 'tar' '-czf' '${archivePath}' '--ignore-failed-read' '--exclude=.git' '--exclude=node_modules' '--' '.' < /dev/null`,
     ]);
+    expect(fake.executedCommands).toEqual([]);
   });
 
   it("bulk download surfaces a tar failure as a provider error", async () => {

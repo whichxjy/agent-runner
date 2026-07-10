@@ -53,6 +53,18 @@ export interface ExecOptions {
   onOutput?: (chunk: ExecOutputChunk) => void;
   /** Cooperative cancellation for cancel/timeout; wired down to the backend. */
   signal?: AbortSignal;
+  /**
+   * Hint that the caller does not need live output: the command is
+   * short-lived, safe to re-run on a transient network failure (a remote
+   * provider may retry the whole invocation), and its output may be delivered
+   * as a single `onOutput` chunk after exit — possibly with stderr merged
+   * into stdout, so callers needing a clean stdout must redirect stderr
+   * themselves. Remote providers can serve such commands through a cheap
+   * one-shot call instead of a streaming session (for Daytona that is ~1
+   * round-trip instead of ~5); `signal` may then only be observed between
+   * attempts. Providers are free to ignore the hint.
+   */
+  buffered?: boolean;
 }
 
 export interface ListFilesOptions {

@@ -178,7 +178,13 @@ export async function executeRun(
     const result = await provider.exec(handle, {
       command,
       env: { ...template.env, ...run.envJson, ...secrets },
-      onOutput: (chunk) => pipeline.append(chunk.stream, chunk.data),
+      // The agent's stdout is its answer — logged as the `agent` stream so the
+      // UI can set it apart from clone/setup output. Stderr stays `stderr`.
+      onOutput: (chunk) =>
+        pipeline.append(
+          chunk.stream === "stdout" ? "agent" : chunk.stream,
+          chunk.data,
+        ),
       signal,
     });
 
@@ -302,6 +308,21 @@ async function collectBestEffort(
   redactor: Redactor,
   now: () => Date,
 ): Promise<void> {
+  // Per-step wall-clock timings, reported in the final "Collected …" log line
+  // so a slow collection is diagnosable from the run's own logs (each step is
+  // remote I/O that can silently stall and retry).
+  const collectStartedAt = now().getTime();
+  const timings: string[] = [];
+  const timed = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    const startedAt = now().getTime();
+    try {
+      return await fn();
+    } finally {
+      timings.push(
+        `${label} ${((now().getTime() - startedAt) / 1000).toFixed(1)}s`,
+      );
+    }
+  };
   try {
     const isDefaultScope = run.artifactPathsJson == null;
     const paths = run.artifactPathsJson ?? [...DEFAULT_ARTIFACT_PATHS];
@@ -314,7 +335,9 @@ async function collectBestEffort(
     // A changes.patch built from the agent's diff leads the artifact set so a
     // reviewer sees "what changed" first (default scope only).
     if (isDefaultScope && baseSha) {
-      const patch = await buildChangesPatch(provider, handle, baseSha);
+      const patch = await timed("patch", () =>
+        buildChangesPatch(provider, handle, baseSha),
+      );
       if (patch && patch.length > 0) {
         seen.add(CHANGES_PATCH_PATH);
         candidates.push({
@@ -331,10 +354,12 @@ async function collectBestEffort(
     let workspaceFiles: ArtifactCandidate[] | undefined;
     if (provider.downloadWorkspaceTar) {
       try {
-        const archive = await provider.downloadWorkspaceTar(handle, {
-          paths,
-          excludeDirs: listOpts?.excludeDirs,
-        });
+        const archive = await timed("archive", () =>
+          provider.downloadWorkspaceTar!(handle, {
+            paths,
+            excludeDirs: listOpts?.excludeDirs,
+          }),
+        );
         workspaceFiles = (
           await extractTarGz(archive, {
             maxBytes: deps.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES,
@@ -354,15 +379,18 @@ async function collectBestEffort(
       }
     }
     if (!workspaceFiles) {
-      workspaceFiles = [];
-      for (const path of paths) {
-        for (const file of await provider.listFiles(handle, path, listOpts)) {
-          workspaceFiles.push({
-            path: file,
-            read: () => provider.downloadFile(handle, file),
-          });
+      workspaceFiles = await timed("walk", async () => {
+        const files: ArtifactCandidate[] = [];
+        for (const path of paths) {
+          for (const file of await provider.listFiles(handle, path, listOpts)) {
+            files.push({
+              path: file,
+              read: () => provider.downloadFile(handle, file),
+            });
+          }
         }
-      }
+        return files;
+      });
     }
     for (const candidate of workspaceFiles) {
       if (seen.has(candidate.path)) continue;
@@ -372,22 +400,19 @@ async function collectBestEffort(
       seen.add(candidate.path);
       candidates.push(candidate);
     }
-    const collected = await collectArtifacts(
-      deps.db,
-      deps.artifactStore,
-      run.id,
-      candidates,
-      {
+    const collected = await timed("store", () =>
+      collectArtifacts(deps.db, deps.artifactStore, run.id, candidates, {
         maxBytes: deps.maxArtifactBytes,
         // Text artifacts are redacted before persisting, so a secret the agent
         // wrote into an output file never reaches the artifact store (§2.2).
         redactor,
         now,
-      },
+      }),
     );
+    const totalSeconds = (now().getTime() - collectStartedAt) / 1000;
     pipeline.append(
       "system",
-      `Collected ${collected.length} artifact(s).`,
+      `Collected ${collected.length} artifact(s) in ${totalSeconds.toFixed(1)}s (${timings.join(", ")}).`,
       now(),
     );
   } catch (err) {
@@ -428,6 +453,9 @@ async function captureExecStdout(
       if (chunk.stream === "stdout") stdout += chunk.data;
     },
     signal,
+    // Captured git plumbing is short-lived and idempotent; remote providers
+    // may serve it in one round-trip instead of a streaming exec session.
+    buffered: true,
   });
   return { exitCode: result.exitCode, stdout };
 }
@@ -470,28 +498,37 @@ async function captureBaseSha(
  * dependency trees (node_modules installed by a setup command or by the agent
  * itself) and secret files never enter the diff, even when the cloned repo has
  * no .gitignore. Best-effort: any failure returns `undefined`.
+ *
+ * The two git invocations run as ONE buffered exec: on a remote provider each
+ * exec costs several round-trips, and collection happens on the latency-
+ * critical path between "run finished" and "artifacts visible". stderr is
+ * silenced on both commands because the buffered contract allows providers to
+ * merge stderr into the captured stream, which would corrupt the patch body.
  */
 async function buildChangesPatch(
   provider: RuntimeProvider,
   handle: RuntimeHandle,
   baseSha: string,
 ): Promise<string | undefined> {
-  const pathspecs = [".", ...toGitPathspecExcludes()];
+  const pathspecs = [".", ...toGitPathspecExcludes()].map(shellQuote).join(" ");
+  const script =
+    `git add -A -N -- ${pathspecs} 2>/dev/null && ` +
+    `git diff ${shellQuote(baseSha)} -- ${pathspecs} 2>/dev/null`;
   try {
-    await provider.exec(handle, {
-      command: ["git", "add", "-A", "-N", "--", ...pathspecs],
-    });
     const { exitCode, stdout } = await captureExecStdout(provider, handle, [
-      "git",
-      "diff",
-      baseSha,
-      "--",
-      ...pathspecs,
+      "sh",
+      "-c",
+      script,
     ]);
     return exitCode === 0 ? stdout : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** Single-quote a string for POSIX sh (`'` → `'\''`). */
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 /** Destroy the runtime (idempotent) and audit the outcome (§7). */

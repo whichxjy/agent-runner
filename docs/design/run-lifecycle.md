@@ -85,6 +85,8 @@ For one picked-up run, driven per phase; each phase both does I/O (via the provi
    · resolve secret refs from env; register values for redaction (§6.2)
    · provider.exec({ command: template(prompt as argv), env, signal })
    · stream stdout/stderr → log-pipeline → redact → run_logs
+     (the agent exec's stdout is tagged as the `agent` stream so the UI can
+     highlight the answer; clone/setup output stays `stdout`)
 
 5. TRANSITION running → succeeded|failed   (CAS by exit code: 0 → succeeded)
 
@@ -93,10 +95,13 @@ For one picked-up run, driven per phase; each phase both does I/O (via the provi
    · default scope = whole workspace ("."): the agent's output is the
      modified repo tree, not a hand-picked output/. A run MAY pin explicit
      artifactPaths to override.
-   · default scope only: build changes.patch (git add -A -N; git diff base_sha,
-     both carrying the workspace-filter exclusions as git pathspecs, so agent
-     tooling, dependency trees, and secret files stay out of the diff even
-     when the cloned repo has no .gitignore) and add it as the leading
+   · default scope only: build changes.patch (git add -A -N && git diff
+     base_sha as ONE buffered exec — collection sits on the latency-critical
+     "run finished → artifacts visible" path, and each remote exec costs
+     round-trips; both commands carry the workspace-filter exclusions as git
+     pathspecs, so agent tooling, dependency trees, and secret files stay out
+     of the diff even when the cloned repo has no .gitignore) and add it as
+     the leading
      artifact — shows "what the agent changed", independent of whether it
      committed or pushed.
    · default scope only: apply the workspace filter — prune .git/node_modules/…

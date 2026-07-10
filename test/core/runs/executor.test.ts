@@ -111,6 +111,29 @@ describe("executor: happy path", () => {
     expect(provider.execCalls[0]?.command[0]).toBe("git");
   });
 
+  it("tags the agent's stdout as the `agent` stream, clone stdout as `stdout`", async () => {
+    const provider = new FakeProvider({
+      onExec: (call, { opts }) => {
+        opts.onOutput?.({
+          stream: "stdout",
+          data: call.command[0] === "git" ? "clone output" : "agent answer",
+        });
+        return { exitCode: 0 } satisfies ExecResult;
+      },
+    });
+    const d = await deps();
+    const run = seedQueued(d);
+    await executeRun(d, provider, run, new AbortController().signal);
+
+    const logs = queryLogs(d.db, run.id, { limit: 1000 });
+    expect(logs.find((l) => l.content === "agent answer")?.stream).toBe(
+      "agent",
+    );
+    expect(logs.find((l) => l.content === "clone output")?.stream).toBe(
+      "stdout",
+    );
+  });
+
   it("keeps the injected stub out of the collected artifacts", async () => {
     const provider = new FakeProvider({
       onExec: (call, { files }) => {
@@ -274,12 +297,14 @@ describe("executor: whole-workspace artifacts", () => {
     return new FakeProvider({
       ...options,
       onExec: (call, { files: fs, opts }) => {
-        if (call.command[0] === "git") {
-          if (call.command[1] === "rev-parse") {
-            opts.onOutput?.({ stream: "stdout", data: `${baseSha}\n` });
-          } else if (call.command[1] === "diff") {
-            opts.onOutput?.({ stream: "stdout", data: diffBody });
-          }
+        if (call.command[0] === "git" && call.command[1] === "rev-parse") {
+          opts.onOutput?.({ stream: "stdout", data: `${baseSha}\n` });
+          return { exitCode: 0 } satisfies ExecResult;
+        }
+        // The changes.patch plumbing (`git add -N && git diff`) arrives as a
+        // single buffered `sh -c` script.
+        if (call.command[0] === "sh" && call.command[2]?.includes("git diff")) {
+          opts.onOutput?.({ stream: "stdout", data: diffBody });
           return { exitCode: 0 } satisfies ExecResult;
         }
         for (const [path, content] of Object.entries(files)) {
@@ -308,6 +333,12 @@ describe("executor: whole-workspace artifacts", () => {
     expect(paths).toContain("changes.patch");
     expect(paths).toContain("src/app.ts");
     expect(paths).toContain("README.md");
+
+    // The collect log line carries per-step timings, so a slow collection is
+    // diagnosable from the run's own logs.
+    expect(logText(d, run.id)).toMatch(
+      /Collected 3 artifact\(s\) in \d+\.\d+s \(patch \d+\.\d+s, walk \d+\.\d+s, store \d+\.\d+s\)\./,
+    );
   });
 
   it("builds changes.patch with the workspace-filter exclusions as pathspecs", async () => {
@@ -319,17 +350,17 @@ describe("executor: whole-workspace artifacts", () => {
 
     // Both the intent-to-add pass and the diff itself must carry the exclude
     // pathspecs, or tooling installed by setup commands (or the agent's own
-    // npm install) lands in the patch when the repo has no .gitignore.
-    const gitAdd = provider.execCalls.find(
-      (c) => c.command[0] === "git" && c.command[1] === "add",
-    );
-    const gitDiff = provider.execCalls.find(
-      (c) => c.command[0] === "git" && c.command[1] === "diff",
-    );
-    for (const call of [gitAdd, gitDiff]) {
-      expect(call?.command).toContain(":(glob,exclude)**/node_modules/**");
-      expect(call?.command).toContain(":(glob,exclude)**/.agent-runner/**");
-      expect(call?.command).toContain(":(glob,exclude)**/.env");
+    // npm install) lands in the patch when the repo has no .gitignore. Both
+    // run inside one buffered `sh -c` script.
+    const script = provider.execCalls.find(
+      (c) => c.command[0] === "sh" && c.command[2]?.includes("git diff"),
+    )?.command[2];
+    const [gitAdd, gitDiff] = (script ?? "").split("&&");
+    expect(gitAdd).toContain("git add -A -N");
+    for (const half of [gitAdd, gitDiff]) {
+      expect(half).toContain("':(glob,exclude)**/node_modules/**'");
+      expect(half).toContain("':(glob,exclude)**/.agent-runner/**'");
+      expect(half).toContain("':(glob,exclude)**/.env'");
     }
   });
 
