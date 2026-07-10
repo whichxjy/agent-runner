@@ -50,7 +50,7 @@ A run includes at least:
 - environment variables and secret references (see §6.2)
 - runtime provider selection
 - `timeoutSeconds` (optional; see §6.3)
-- optional `artifactPaths` globs (see §3.4)
+- optional `artifactPaths` (verbatim paths; see §3.4)
 - status: `queued`, `provisioning`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out`
 - logs
 - artifacts
@@ -65,7 +65,7 @@ queued → provisioning → running → succeeded | failed | cancelled | timed_o
 - All status transitions are written by the control plane. The agent inside the runtime reports nothing; its only signal to the control plane is the process exit code.
 - State transitions must be atomic; competing transitions (e.g. cancel vs. timeout) must never produce two terminal states.
 - **Scheduling:** run creation persists the run as `queued` and returns; an in-process worker picks it up immediately and drives it forward. There is no global or per-tenant concurrency cap in v1 (see §9), so `queued` is typically brief.
-- **Crash recovery:** on startup, the service marks every non-terminal run as `failed` (with an "orchestrator restarted" reason) and makes a best effort to destroy any runtime recorded for it. Resuming in-flight runs across restarts is out of scope (§9).
+- **Crash recovery:** on startup, the service marks every non-terminal run as `timed_out` (when its deadline had already passed) or `failed` (with an "orchestrator restarted" reason) and makes a best effort to destroy any runtime recorded for it. Resuming in-flight runs across restarts is out of scope (§9).
 - **Success criterion:** a run is `succeeded` when the agent command exits with code 0, and `failed` otherwise (including provider errors during provisioning). Richer signals (e.g. agent-runtime hooks reporting task outcome) are a documented future extension.
 - Artifacts must be copied out of the runtime and persisted by the control plane **before** the runtime is destroyed.
 
@@ -87,10 +87,10 @@ The prompt is tenant-supplied input: it must be passed to the agent process as a
 
 ### 3.4 Artifacts
 
-Artifacts are collected and persisted by the control plane when the run reaches a terminal state, before the runtime is destroyed. By default the **entire workspace** is the artifact set — an agent's output is the modified repository tree — filtered to exclude VCS and dependency directories (`.git`, `node_modules`, …) and secret-bearing files (`.env`, `.env.*`, …). A synthetic `changes.patch` artifact (the agent's diff against the cloned base commit, including untracked files) is collected alongside the workspace files. A run may optionally narrow the set with `artifactPaths` globs (e.g. `dist/**`). Collection is attempted on **every** terminal state — including `failed`, `cancelled`, and `timed_out` — on a best-effort basis (partial output is valuable for debugging); a collection failure never changes the run's terminal status.
+Artifacts are collected and persisted by the control plane when the run reaches a terminal state, before the runtime is destroyed. By default the **entire workspace** is the artifact set — an agent's output is the modified repository tree — filtered to exclude VCS and dependency directories (`.git`, `node_modules`, …) and secret-bearing files (`.env`, `.env.*`, …). A synthetic `changes.patch` artifact (the agent's diff against the cloned base commit, including untracked files) is collected alongside the workspace files. A run may optionally narrow the set with explicit `artifactPaths` (verbatim file or directory paths, e.g. `dist`; globs are not supported). Collection is attempted on **every** terminal state — including `failed`, `cancelled`, and `timed_out` — on a best-effort basis (partial output is valuable for debugging); a collection failure never changes the run's terminal status.
 
 - Persisted artifacts live on the control plane's local filesystem under a data directory (e.g. `data/artifacts/<runId>/...`, alongside the SQLite file); the database stores artifact *metadata* only (run, relative path, size, timestamps), never file contents. Files on disk can be streamed directly by `GET /runs/:id/artifacts` and served by the local deploy adapter. When the control plane itself is deployed, the data directory maps to the platform's persistent disk (Docker volume, Fly Volume, …); object storage is a future extension (§9).
-- Total artifact size is capped (default 100 MB). Exceeding the cap aborts collection: no artifacts are persisted (no silent truncation), the failure is recorded as a run log event and an audit entry, and the run's terminal status is unaffected — the run may be `succeeded` with zero artifacts and a recorded collection error.
+- Total artifact size is capped (default 100 MB). Exceeding the cap aborts collection: no artifacts are persisted (no silent truncation), the failure is recorded as a run log event, and the run's terminal status is unaffected — the run may be `succeeded` with zero artifacts and a recorded collection error.
 - Deployments read exclusively from persisted artifacts (see §5); the live workspace is never a deploy source, because the runtime is destroyed at terminal state.
 
 ### 3.5 Logs
@@ -116,6 +116,7 @@ Exact shapes may vary, but the API must support at least:
 - `GET /runs/:id/artifacts/*path` — stream one persisted artifact file
 - `POST /providers/test` — validate provider connectivity/credentials before creating runs (e.g. `{ "provider": "daytona" }` performs a lightweight authenticated call and returns ok/latency or a structured error such as `PROVIDER_ERROR`). Provider credentials are service-level operator configuration shared by all tenants, so this endpoint has no tenant dimension.
 - `POST /deployments` — deploy a run's artifacts (see §5)
+- `GET /deployments?runId=…` — list a run's deployments, newest first
 - `GET /deployments/:id` — poll one deployment's status (deploys are async; see §5)
 - `GET /audit-logs` — list audit records scoped to the caller's own resources (paginated, newest first)
 - `GET /meta` — report enabled capabilities (agent types, providers, deploy targets, default timeout) so clients can discover instead of guess
@@ -202,7 +203,7 @@ Deferred to future work, and documented as such:
 - Real authentication/authorization (tenancy is asserted via a caller header; production would use real auth)
 - Horizontal scaling of the scheduler (single-process worker loop)
 - Concurrency limits, global or per-tenant, and any run queueing policy (runs execute as soon as they are created)
-- Resuming in-flight runs across service restarts (marked `failed` on startup; see §3.2)
+- Resuming in-flight runs across service restarts (marked `failed`/`timed_out` on startup; see §3.2)
 - Retention policies for logs and artifacts (persisted indefinitely in v1)
 - Object storage (S3/R2) for artifacts, making the control plane stateless (local filesystem data directory in v1)
 - Tenant-defined agent command templates (operator configuration only, to avoid arbitrary-command-execution-as-a-feature)

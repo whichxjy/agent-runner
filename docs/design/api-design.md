@@ -38,7 +38,7 @@ Every failure — including validation and 404 — returns:
 
 For `VALIDATION_ERROR`, `details` is `{ "issues": [ { "path", "message" } ] }` — field paths and messages only, never the submitted values.
 
-Never a bare 500. Unhandled exceptions map to `INTERNAL_ERROR` with a generic message (no stack/secret leakage). The one exception to the envelope is the public preview route's 404 (§3.3). See [security-and-observability.md](security-and-observability.md) §5 for the code catalogue.
+Never a bare 500. Unhandled exceptions map to `INTERNAL_ERROR` with a generic message (no stack/secret leakage). The one exception to the envelope is the public preview route's 404 (§3.4). See [security-and-observability.md](security-and-observability.md) §5 for the code catalogue.
 
 ## 2. Runs
 
@@ -202,11 +202,16 @@ Response `201 Created` (deployment starts async in `pending`):
 
 Rules:
 - `deployTarget` is an open string checked against the deploy-target registry: unknown/disabled targets are rejected synchronously with `400 DEPLOY_NOT_CONFIGURED` before any record is written.
+- `artifactPath`/`workspacePath` must be a relative path with no `..` segments (`400 VALIDATION_ERROR` otherwise) — a traversal could otherwise point the deploy at another run's (another tenant's) artifact directory. The deploy executor re-checks the resolved path as defence in depth.
 - Run must be owned by the caller (`404 RUN_NOT_FOUND` otherwise) and `succeeded` — any other state → `409 INVALID_STATE` (`§5`).
 - Each call creates a new deployment; earlier deployments stay valid (`§5`).
 - Writes audit entries: `deployment.created` on create, `deployment.finished` (outcome success/failure) when the async task reaches a terminal state (`§6.6`).
 
-### 3.2 `GET /deployments/:id` — deployment status
+### 3.2 `GET /deployments?runId=…` — list a run's deployments
+
+Owner-scoped. Returns `{ "deployments": [ … ] }`, newest first, each item shaped as in §3.3. An absent or cross-tenant `runId` → `404 RUN_NOT_FOUND`, so a caller can tell "no deployments yet" apart from "no such run".
+
+### 3.3 `GET /deployments/:id` — deployment status
 
 Owner-scoped. Returns status, `url` when `succeeded`, structured error when `failed`, and the adapter's progress log lines (filled in as the deploy executes, so a polling client sees diagnostics mid-flight).
 
@@ -226,7 +231,7 @@ Owner-scoped. Returns status, `url` when `succeeded`, structured error when `fai
 > observe the async deploy lifecycle (`pending → deploying → …`).
 > Resolved: implemented (§7).
 
-### 3.3 `GET /preview/:deploymentId/*` — local deploy adapter (public)
+### 3.4 `GET /preview/:deploymentId/*` — local deploy adapter (public)
 
 Serves persisted artifacts for a `local`-target deployment. **Not tenant-scoped**: the unguessable `deploymentId` is the credential ("URL as capability", `§5`). Only resolves for deployments whose target is `local` and whose status is `succeeded`. An empty subpath serves `index.html`. Misses (unknown deployment, wrong target/status, missing file) return Fastify's plain 404, not the structured envelope — a documented exception to §1.4. Documented as a deliberate trade-off in the README.
 
@@ -291,6 +296,7 @@ Owner-scoped, paginated, newest first.
 | GET    | `/runs/:id/artifacts`        | ✅ | list artifact metadata |
 | GET    | `/runs/:id/artifacts/*path`  | ✅ | stream one artifact |
 | POST   | `/deployments`               | ✅ | deploy artifacts |
+| GET    | `/deployments?runId=…`       | ✅ | list a run's deployments |
 | GET    | `/deployments/:id`           | ✅ | deployment status |
 | GET    | `/preview/:deploymentId/*`   | ❌ (URL-as-capability) | serve local deployment |
 | POST   | `/providers/test`            | header required, no scoping | validate provider creds |
@@ -304,6 +310,6 @@ Owner-scoped, paginated, newest first.
 
 All previously open questions are resolved in the implementation:
 
-- **Deployment status endpoint** (`GET /deployments/:id`): resolved — implemented (§3.2) to observe the async lifecycle.
+- **Deployment status endpoint** (`GET /deployments/:id`): resolved — implemented (§3.3) to observe the async lifecycle.
 - **Async vs. sync deploy:** resolved — async-uniform. Every create returns `201 pending` and clients poll `GET /deployments/:id`, regardless of target, so both adapters share one contract.
 - **Log entry timestamp format:** resolved — ISO-8601 strings in responses (stored as epoch ms).

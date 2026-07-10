@@ -131,11 +131,16 @@ export function getDeployment(db: Db, ownerId: string, id: string): Deployment {
   return deployment;
 }
 
-/** List an owner's deployments for a run, newest first. */
+/**
+ * List an owner's deployments for a run, newest first. Throws
+ * {@link RunNotFoundError} if the run is absent/cross-tenant (§1), so a caller
+ * can tell "no deployments yet" apart from "no such run".
+ */
 export function listDeployments(
   db: Db,
   ownerId: string,
   runId: string,
 ): Deployment[] {
+  if (!getRunForOwner(db, ownerId, runId)) throw new RunNotFoundError(runId);
   return listDeploymentsForRun(db, ownerId, runId);
 }

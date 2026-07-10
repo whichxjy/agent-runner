@@ -74,6 +74,8 @@ export interface ExecutorDeps {
   /** Environment secret values are resolved from; defaults to `process.env`. */
   secretsEnv?: NodeJS.ProcessEnv;
   now?: () => Date;
+  /** Backoff sleep between clone retries; injectable for tests. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** Non-provider pipeline failure carrying a stable code for `error_code`. */
@@ -132,7 +134,7 @@ export async function executeRun(
     // Persist the handle immediately so crash-recovery cleanup can find it.
     setRuntimeRef(deps.db, run.id, { id: handle.id, raw: handle.raw });
 
-    await cloneSource(provider, handle, run, pipeline, signal);
+    await cloneSource(deps, provider, handle, run, pipeline, signal);
     // Capture the source HEAD now, before the agent runs, as the diff base for
     // the `changes.patch` artifact. Best-effort: a repo without git history just
     // yields no baseSha and no patch later.
@@ -230,28 +232,50 @@ export async function executeRun(
   }
 }
 
+/**
+ * Total clone attempts and the backoff before each retry. A `git clone` over
+ * the network fails transiently often enough (DNS blips, remote hangups) that
+ * failing the whole run on the first non-zero exit is needlessly brittle; git
+ * cleans up a failed clone's partial checkout itself, so a retry into the
+ * same workspace is safe.
+ */
+const CLONE_ATTEMPTS = 3;
+const CLONE_RETRY_DELAYS_MS = [250, 1000] as const;
+
 /** Clone the source repo into the workspace root via `exec` (§3 step 2). */
 async function cloneSource(
+  deps: ExecutorDeps,
   provider: RuntimeProvider,
   handle: RuntimeHandle,
   run: Run,
   pipeline: LogPipeline,
   signal: AbortSignal,
 ): Promise<void> {
+  const sleep =
+    deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   pipeline.append("system", `Cloning ${run.sourceRepoUrl}.`);
   const command = ["git", "clone", "--depth", "1"];
   if (run.sourceRef) command.push("--branch", run.sourceRef);
   command.push(run.sourceRepoUrl, ".");
-  const result = await provider.exec(handle, {
-    command,
-    onOutput: (chunk) => pipeline.append(chunk.stream, chunk.data),
-    signal,
-  });
-  if (result.exitCode !== 0) {
-    throw new PipelineError(
-      "CLONE_FAILED",
-      `git clone failed with exit code ${result.exitCode}.`,
+  for (let attempt = 1; ; attempt++) {
+    const result = await provider.exec(handle, {
+      command,
+      onOutput: (chunk) => pipeline.append(chunk.stream, chunk.data),
+      signal,
+    });
+    if (result.exitCode === 0) return;
+    // Cancellation/timeout aborts the exec; don't retry a run being torn down.
+    if (attempt >= CLONE_ATTEMPTS || signal.aborted) {
+      throw new PipelineError(
+        "CLONE_FAILED",
+        `git clone failed with exit code ${result.exitCode}.`,
+      );
+    }
+    pipeline.append(
+      "system",
+      `git clone failed with exit code ${result.exitCode}; retrying (attempt ${attempt + 1}/${CLONE_ATTEMPTS}).`,
     );
+    await sleep(CLONE_RETRY_DELAYS_MS[attempt - 1] ?? 1000);
   }
 }
 

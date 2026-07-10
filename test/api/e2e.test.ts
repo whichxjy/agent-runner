@@ -374,6 +374,72 @@ describe("§8 deployments over HTTP", () => {
     expect(res.statusCode).toBe(400);
   });
 
+  it("rejects an artifactPath that traverses out of the run's artifacts", async () => {
+    harness = await createApiHarness({ onExec: happyExec() });
+    const { app } = harness;
+    const run = (await createRun(app, OWNER_A)).json<RunWire>();
+    await waitForRunStatus(app, OWNER_A, run.id, "succeeded");
+
+    // `..` would point the deploy at another run's (another tenant's)
+    // artifact directory; it must be rejected up front.
+    for (const artifactPath of ["../other-run", "a/../../b", "/etc"]) {
+      const res = await injectAs(app, OWNER_A, {
+        method: "POST",
+        url: "/deployments",
+        payload: { runId: run.id, deployTarget: "local", artifactPath },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({
+        error: { code: "VALIDATION_ERROR" },
+      });
+    }
+  });
+
+  it("lists a run's deployments, owner-scoped", async () => {
+    harness = await createApiHarness({ onExec: happyExec() });
+    const h = harness;
+    const { app } = h;
+    const run = (await createRun(app, OWNER_A)).json<RunWire>();
+    await waitForRunStatus(app, OWNER_A, run.id, "succeeded");
+    await waitFor(() => h.provider.destroyCalls === 1);
+
+    const created = await injectAs(app, OWNER_A, {
+      method: "POST",
+      url: "/deployments",
+      payload: { runId: run.id, deployTarget: "local", artifactPath: "output" },
+    });
+    expect(created.statusCode).toBe(201);
+    const deployment = created.json<DeploymentWire>();
+
+    const listed = await injectAs(app, OWNER_A, {
+      method: "GET",
+      url: `/deployments?runId=${run.id}`,
+    });
+    expect(listed.statusCode).toBe(200);
+    const { deployments } = listed.json<{ deployments: DeploymentWire[] }>();
+    expect(deployments.map((d) => d.id)).toContain(deployment.id);
+
+    // Another owner cannot see the run's deployments (non-existence over 403).
+    const crossTenant = await injectAs(app, OWNER_B, {
+      method: "GET",
+      url: `/deployments?runId=${run.id}`,
+    });
+    expect(crossTenant.statusCode).toBe(404);
+
+    // Drive to a terminal state so the async deploy finishes before the
+    // harness closes the DB.
+    const start = Date.now();
+    while (Date.now() - start < 3000) {
+      const res = await injectAs(app, OWNER_A, {
+        method: "GET",
+        url: `/deployments/${deployment.id}`,
+      });
+      const status = res.json<DeploymentWire>().status;
+      if (status === "succeeded" || status === "failed") break;
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  });
+
   it("rejects an unknown deploy target synchronously", async () => {
     harness = await createApiHarness({ onExec: happyExec() });
     const { app } = harness;

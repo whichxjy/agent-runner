@@ -116,7 +116,7 @@ curl -s -X POST http://localhost:3000/deployments \
   -d '{ "runId": "<runId>", "deployTarget": "local" }'
 ```
 
-Returns `201` with a `pending` deployment; poll `GET /deployments/:id` until `succeeded` and open the returned `url` (for `local`, a `/preview/<deploymentId>/…` link served by the control plane; for `cloudflare-pages`, a real `*.pages.dev` URL). The response also carries `logs` — the deploy adapter's progress lines, filled in as the deploy executes. `artifactPath` (alias `workspacePath`) selects a subdirectory of the run's artifacts; omitted, the whole artifact root is deployed. Deployments read **persisted artifacts only** — the runtime is already destroyed — and are audited twice: `deployment.created` on create, `deployment.finished` (with success/failure outcome) at the terminal state. Failures are structured (`DEPLOY_NOT_CONFIGURED`, `DEPLOY_ERROR`, …).
+Returns `201` with a `pending` deployment; poll `GET /deployments/:id` until `succeeded` and open the returned `url` (for `local`, a `/preview/<deploymentId>/…` link served by the control plane; for `cloudflare-pages`, a real `*.pages.dev` URL). The response also carries `logs` — the deploy adapter's progress lines, filled in as the deploy executes. `artifactPath` (alias `workspacePath`) selects a subdirectory of the run's artifacts (relative, no `..` — traversal is rejected with `400 VALIDATION_ERROR`); omitted, the site root is inferred: if every collected artifact shares a single top-level directory (e.g. `output/`), that directory is deployed, otherwise the whole artifact root is. `GET /deployments?runId=<runId>` lists a run's deployments. Deployments read **persisted artifacts only** — the runtime is already destroyed — and are audited twice: `deployment.created` on create, `deployment.finished` (with success/failure outcome) at the terminal state. Failures are structured (`DEPLOY_NOT_CONFIGURED`, `DEPLOY_ERROR`, …).
 
 ### Endpoint summary
 
@@ -127,7 +127,7 @@ Returns `201` with a `pending` deployment; poll `GET /deployments/:id` until `su
 | `GET /runs/:id/logs?after=&limit=` | Cursor-paginated logs |
 | `POST /runs/:id/cancel` | Cancel a queued/provisioning/running run |
 | `GET /runs/:id/artifacts` · `GET /runs/:id/artifacts/*` | List / stream artifacts |
-| `POST /deployments` · `GET /deployments/:id` | One-click deploy + status |
+| `POST /deployments` · `GET /deployments?runId=` · `GET /deployments/:id` | One-click deploy + list + status |
 | `POST /providers/test` | Provider connectivity check (`{ ok, latencyMs }`) |
 | `GET /audit-logs` | Owner's audit trail, newest first |
 | `GET /meta` | Enabled agent types / providers / deploy targets |
@@ -179,7 +179,7 @@ SQLite (WAL) at `<DATA_DIR>/agent-runner.db`; artifact bytes on the filesystem a
 | Table | Contents |
 | :--- | :--- |
 | `runs` | owner, source repo/ref, agent type, prompt, provider, env, secret **names**, artifact paths, timeout, status, deadline, runtime handle (JSON), base SHA, error code/message, idempotency payload hash, timestamps (incl. `artifacts_collected_at`); partial unique index on `(owner_id, idempotency_key)` |
-| `run_logs` | append-only `(run_id, seq)` log lines with stream (`stdout`/`stderr`/`system`), pre-redacted |
+| `run_logs` | append-only `(run_id, seq)` log lines with stream (`stdout`/`stderr`/`system`/`agent` — the agent process's stdout, tagged for UI highlighting), pre-redacted |
 | `artifacts` | per-run file metadata (path, size, content type); unique `(run_id, path)` |
 | `deployments` | run, owner, target, artifact path, `pending/deploying/succeeded/failed`, URL, error, adapter log lines |
 | `audit_logs` | owner, actor, action, target, `success/failure` outcome, detail JSON |
@@ -228,7 +228,7 @@ The same conventions as the built-in `claude-code` template apply: install the C
 
 **Tenant isolation.** Every service query filters by the resolved owner; cross-tenant access to a run, its logs, its artifacts, or cancel returns the same `404` as a nonexistent id (existence is not revealed). The `X-Owner-Id` header is an explicit stand-in for real authentication — the isolation logic is real, the identity layer is not (see production gaps below).
 
-**Secrets boundary.** Runs carry secret **names** only (`secretRefs`); values live solely in the control plane's environment and are resolved at execution time, injected into the agent process, and registered with a per-run redactor. Redaction happens by construction: every log line is scanned (literal match, longest-first) and rewritten to `[REDACTED]` **before** persisting, and every collected **text artifact** (anything that decodes as strict UTF-8, including `changes.patch`) goes through the same scan before its bytes are stored. Artifact collection additionally excludes secret-bearing files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `.netrc`, …) and build/VCS directories. API responses never echo secret values; a missing secret fails the run (`SECRET_NOT_FOUND`) before the agent starts. Known redaction limits: the scan is literal, so values shorter than `REDACTION_MIN_LENGTH`, a secret split across two log chunks, base64/otherwise-encoded reflections, and secrets embedded in binary artifacts are not caught — the primary defense remains keeping values out of stored paths entirely.
+**Secrets boundary.** Runs carry secret **names** only (`secretRefs`); values live solely in the control plane's environment and are resolved at execution time, injected into the agent process, and registered with a per-run redactor. Redaction happens by construction: every log line is scanned (literal match, longest-first) and rewritten to `[REDACTED]` **before** persisting, and every collected **text artifact** (anything that decodes as strict UTF-8, including `changes.patch`) goes through the same scan before its bytes are stored. Artifact collection additionally excludes secret-bearing files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `.netrc`, …) and build/VCS directories. API responses never echo secret values; a missing secret fails the run (`SECRET_NOT_FOUND`) before the agent starts. Deployment logs pass through a redactor seeded with the configured provider/deploy credentials, so a deploy CLI echoing its token never lands in the database. Known redaction limits: the scan is literal, so values shorter than `REDACTION_MIN_LENGTH`, a secret split across two log chunks, base64/otherwise-encoded reflections, and secrets embedded in binary artifacts are not caught — the primary defense remains keeping values out of stored paths entirely.
 
 **Timeout.** The control plane is the timeout authority: `deadlineAt` is set when a run leaves the queue, the worker checks deadlines every tick, CASes the run to `timed_out`, and aborts the in-flight exec; artifact collection and runtime destruction still happen.
 

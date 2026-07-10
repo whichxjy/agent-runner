@@ -51,6 +51,7 @@ The central business record (`§3.1`).
 | `created_at`       | integer         | |
 | `started_at`       | integer nullable| set at `provisioning` (`§3.1`) |
 | `finished_at`      | integer nullable| set at terminal state |
+| `artifacts_collected_at` | integer nullable | set when best-effort artifact collection settles; signals clients the artifact list is final (`§3.4`) |
 
 Indexes: `(owner_id, created_at)` for listing (newest-first ordering is applied at query time); `(status)` for the worker to find `queued` runs and non-terminal runs with deadlines. **Partial unique index** on `(owner_id, idempotency_key) WHERE idempotency_key IS NOT NULL` — the race-safe idempotency constraint (§3.6). Partial so the many runs created without a key are exempt (SQLite excludes `NULL`s from a partial index).
 

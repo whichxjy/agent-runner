@@ -67,7 +67,9 @@ For one picked-up run, driven per phase; each phase both does I/O (via the provi
 2. PROVISION
    · provider.create({ runId }) → RuntimeHandle
    · persist runtime_ref_json immediately (so cleanup survives a crash)
-   · git clone source.repoUrl @ ref into workspace  (via exec)
+   · git clone source.repoUrl @ ref into workspace  (via exec; a non-zero
+     exit is retried up to 3 attempts with a short backoff — transient
+     network flakes shouldn't fail the run — then CLONE_FAILED)
    · capture base_sha = git rev-parse HEAD           (diff base for §3.4)
    · inject demo stub agent via uploadFile — ONLY when agentType = "stub",
      and under the `.agent-runner/` prefix so it stays out of artifacts and

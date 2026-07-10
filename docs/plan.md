@@ -59,7 +59,7 @@ Provider and deploy-target selection are already fixed by their dedicated docs: 
 
 - [x] `worker.ts`: `queued` pickup + deadline (timeout) poller
 - [x] `executor.ts`: provision → setup → running → execute → collect → terminal → cleanup
-- [x] timeout (AbortSignal), cancellation, crash-recovery sweep (mark non-terminal `failed` + destroy on startup)
+- [x] timeout (AbortSignal), cancellation, crash-recovery sweep (mark non-terminal `failed`/`timed_out` + destroy on startup)
 
 ## Phase 5 — API layer
 

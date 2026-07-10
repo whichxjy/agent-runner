@@ -1,13 +1,16 @@
 import {
   createDeployment,
   getDeployment,
+  listDeployments,
 } from "../../core/deployments/deployment-service.js";
 import { DeployNotConfiguredError } from "../../core/errors.js";
 import { serializeDeployment } from "../serializers.js";
 import {
   createDeploymentBodySchema,
   deploymentIdParamsSchema,
+  deploymentListResponseSchema,
   deploymentResponseSchema,
+  listDeploymentsQuerySchema,
 } from "../schemas/deployments.js";
 import type { ApiDeps } from "../context.js";
 import type { FastifyPluginAsyncZod } from "fastify-type-provider-zod";
@@ -51,6 +54,24 @@ export function deploymentsRoutes(deps: ApiDeps): FastifyPluginAsyncZod {
         reply.status(201);
         return serializeDeployment(deployment);
       },
+    );
+
+    // ── GET /deployments?runId=… ───────────────────────────────
+    app.get(
+      "/deployments",
+      {
+        schema: {
+          querystring: listDeploymentsQuerySchema,
+          response: { 200: deploymentListResponseSchema },
+        },
+      },
+      (request) => ({
+        deployments: listDeployments(
+          deps.db,
+          request.ownerId,
+          request.query.runId,
+        ).map(serializeDeployment),
+      }),
     );
 
     // ── GET /deployments/:id ───────────────────────────────────

@@ -217,4 +217,4 @@ The extension path required by `§2.2` / `§5`, to be documented in the README:
 Both questions are resolved in the implementation:
 
 - **`start` semantics:** kept in the interface as a no-op for Local/Daytona (both effectively start on `create`); backends that separate the two (Fly.io) can implement it for real.
-- **`downloadFile` for directories:** artifact collection uses `listFiles` + per-file `downloadFile`, with `excludeDirs` pruning during the walk so remote listing stays cheap; no `downloadDir`/tar-stream method was needed.
+- **`downloadFile` for directories:** artifact collection uses `listFiles` + per-file `downloadFile`, with `excludeDirs` pruning during the walk so remote listing stays cheap. The optional bulk `downloadWorkspaceTar` (`§2`) was added later for remote providers, where per-file round-trips are too slow; the walk remains the universal fallback.

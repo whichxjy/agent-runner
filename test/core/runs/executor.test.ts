@@ -50,6 +50,8 @@ async function deps(
     stubAgentSource: "// stub",
     redactionMinLength: 6,
     secretsEnv: {},
+    // Skip the real clone-retry backoff so tests stay instant.
+    sleep: () => Promise.resolve(),
     ...overrides,
   };
 }
@@ -196,9 +198,16 @@ describe("executor: failure paths", () => {
     expect(logText(d, run.id)).toContain("Artifact collection failed");
   });
 
-  it("fails the run when git clone fails, still cleaning up", async () => {
+  it("fails the run when git clone keeps failing, still cleaning up", async () => {
+    let cloneAttempts = 0;
     const provider = new FakeProvider({
-      onExec: (call) => ({ exitCode: call.command[0] === "git" ? 1 : 0 }),
+      onExec: (call) => {
+        if (call.command[0] === "git" && call.command[1] === "clone") {
+          cloneAttempts++;
+          return { exitCode: 1 };
+        }
+        return { exitCode: 0 };
+      },
     });
     const d = await deps();
     const run = seedQueued(d);
@@ -207,7 +216,30 @@ describe("executor: failure paths", () => {
     const final = getRunById(d.db, run.id);
     expect(final?.status).toBe("failed");
     expect(final?.errorCode).toBe("CLONE_FAILED");
+    // Transient-failure retries are exhausted before the run fails.
+    expect(cloneAttempts).toBe(3);
     expect(provider.destroyCalls).toBe(1);
+  });
+
+  it("retries a transiently failing clone and succeeds", async () => {
+    let cloneAttempts = 0;
+    const provider = new FakeProvider({
+      onExec: (call) => {
+        if (call.command[0] === "git" && call.command[1] === "clone") {
+          cloneAttempts++;
+          // First attempt flakes (network blip), second lands.
+          return { exitCode: cloneAttempts === 1 ? 128 : 0 };
+        }
+        return { exitCode: 0 };
+      },
+    });
+    const d = await deps();
+    const run = seedQueued(d);
+    await executeRun(d, provider, run, new AbortController().signal);
+
+    expect(getRunById(d.db, run.id)?.status).toBe("succeeded");
+    expect(cloneAttempts).toBe(2);
+    expect(logText(d, run.id)).toContain("retrying (attempt 2/3)");
   });
 
   it("aborts before provisioning if the run was already cancelled (lost CAS)", async () => {

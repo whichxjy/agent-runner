@@ -131,8 +131,9 @@ export class Worker {
   private spawn(run: Run): void {
     const provider = this.providers.get(run.provider);
     if (!provider) {
-      // Unknown provider slipped past API validation; fail the run directly
-      // (it never entered provisioning) rather than leave it queued forever.
+      // `POST /runs` accepts any provider string by design (the run is queued
+      // before the registry is consulted); an unknown/disabled provider is
+      // failed here at pickup rather than left queued forever.
       transition(this.db, run.id, "queued", "failed", {
         finishedAt: this.now(),
         errorCode: "PROVIDER_NOT_CONFIGURED",
