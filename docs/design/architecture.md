@@ -215,9 +215,21 @@ POST /deployments (runId, deployTarget, artifactPath?)
 
 ## 6. Configuration & startup
 
-- All operator configuration comes from the process environment, parsed and validated once at startup (`config/env.ts`). Missing required config for an *enabled* cloud path fails fast; the local paths need no config. Agent templates can be added or replaced without touching source via `AGENT_TEMPLATES_JSON` (a JSON registry merged onto the built-ins).
+- All operator configuration comes from the process environment, parsed and validated once at startup (`config/env.ts`). Missing required config for an *enabled* cloud path fails fast; the local paths need no config. Agent templates can be added or replaced without touching source via `AGENT_TEMPLATES_JSON` (a JSON registry merged onto the built-ins; see §6.1).
 - Startup sequence (`index.ts`): load config → open DB → run migrations (`§7` schema init step) → build adapter registries → build the artifact store and agent templates → **crash recovery** (mark non-terminal runs `failed` — or `timed_out` when their deadline passed during the downtime — and best-effort destroy their runtimes; see [run-lifecycle.md](run-lifecycle.md)) → start worker loop → build Fastify app → listen.
 - Single command: `pnpm dev` (tsx).
+
+### 6.1 Adding an agent type via `AGENT_TEMPLATES_JSON`
+
+`AGENT_TEMPLATES_JSON` is a JSON registry of agent templates validated at startup and merged onto the built-ins; an existing key replaces that built-in. Adding `codex` needs no code change:
+
+```bash
+AGENT_TEMPLATES_JSON='{"codex":{"command":[".agent-runner/codex-cli/node_modules/.bin/codex","exec","--dangerously-bypass-approvals-and-sandbox","{{PROMPT}}"],"setupCommands":[["npm","install","--prefix",".agent-runner/codex-cli","@openai/codex"]]}}'
+```
+
+The same conventions as the built-in `claude-code` template apply: install the CLI under `.agent-runner/` (via `npm --prefix`) so the workspace filter keeps the install out of the agent's diff and artifacts, and invoke the installed binary by path — a bare local `npm install` would leave it off `PATH`. `codex exec` is the CLI's non-interactive mode; `--dangerously-bypass-approvals-and-sandbox` is its analogue of `--dangerously-skip-permissions`, acceptable because the runtime is already a disposable per-run sandbox. Credentials (e.g. `OPENAI_API_KEY`) come from the run's `secretRefs`, never from the template.
+
+…or bake the CLI into a provider image via `DAYTONA_IMAGE` and skip `setupCommands` entirely (e.g. `{"hermes":{"command":["hermes","run","{{PROMPT}}"]}}`).
 
 ## 7. Cross-cutting concerns
 

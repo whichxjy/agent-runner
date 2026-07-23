@@ -65,9 +65,7 @@ All configuration is environment variables, validated once at startup (`src/conf
 | `CF_API_TOKEN` + `CF_ACCOUNT_ID` | — | **Both set registers the `cloudflare-pages` deploy target** |
 | `CF_PAGES_PROJECT` | auto | Optional Pages project name (lazily created otherwise) |
 
-Any other variable in the control plane's environment (e.g. `ANTHROPIC_AUTH_TOKEN`) can be referenced by a run's `secretRefs` — see [Production requirements](#production-requirements--how-each-is-implemented).
-
-`GET /meta` reports what is actually enabled (`agentTypes`, `providers`, `deployTargets`, default timeout), so clients can discover capabilities instead of guessing.
+Any other variable in the control plane's environment (e.g. `ANTHROPIC_AUTH_TOKEN`) can be referenced by a run's `secretRefs`. `GET /meta` reports what is actually enabled (`agentTypes`, `providers`, `deployTargets`, default timeout), so clients can discover capabilities instead of guessing.
 
 ## Using the API
 
@@ -99,7 +97,7 @@ curl -s -H 'x-owner-id: alice' http://localhost:3000/runs/<runId>/artifacts
 curl -s -H 'x-owner-id: alice' -X POST http://localhost:3000/runs/<runId>/cancel
 ```
 
-Run statuses: `queued → provisioning → running → succeeded | failed | cancelled | timed_out`. Logs are cursor-paginated (`?after=<seq>`); artifacts stream from `GET /runs/:id/artifacts/<path>`. Artifacts are collected best-effort *after* the terminal status is set; the run's `artifactsCollectedAt` timestamp marks when the artifact list is final. With the default artifact scope, a `changes.patch` artifact (the agent's diff against the cloned base commit, including untracked files) is always collected alongside the workspace files.
+Run statuses: `queued → provisioning → running → succeeded | failed | cancelled | timed_out`. Logs are cursor-paginated (`?after=<seq>`); artifacts stream from `GET /runs/:id/artifacts/<path>`. Artifacts are collected best-effort *after* the terminal status is set (`artifactsCollectedAt` marks when the list is final), and always include a `changes.patch` — the agent's diff against the cloned base commit.
 
 ### One-click deploy
 
@@ -112,7 +110,7 @@ curl -s -X POST http://localhost:3000/deployments \
   -d '{ "runId": "<runId>", "deployTarget": "local" }'
 ```
 
-Returns `201` with a `pending` deployment; poll `GET /deployments/:id` until `succeeded` and open the returned `url` (for `local`, a `/preview/<deploymentId>/…` link served by the control plane; for `cloudflare-pages`, a real `*.pages.dev` URL). The response also carries `logs` — the deploy adapter's progress lines, filled in as the deploy executes. `artifactPath` (alias `workspacePath`) selects a subdirectory of the run's artifacts (relative, no `..` — traversal is rejected with `400 VALIDATION_ERROR`); omitted, the site root is inferred: if every collected artifact shares a single top-level directory (e.g. `output/`), that directory is deployed, otherwise the whole artifact root is. `GET /deployments?runId=<runId>` lists a run's deployments. Deployments read **persisted artifacts only** — the runtime is already destroyed — and are audited twice: `deployment.created` on create, `deployment.finished` (with success/failure outcome) at the terminal state. Failures are structured (`DEPLOY_NOT_CONFIGURED`, `DEPLOY_ERROR`, …).
+Returns `201` with a `pending` deployment; poll `GET /deployments/:id` until `succeeded` and open the returned `url` (for `local`, a `/preview/<deploymentId>/…` link served by the control plane; for `cloudflare-pages`, a real `*.pages.dev` URL). `artifactPath` selects a subdirectory of the run's artifacts (traversal is rejected); omitted, the site root is inferred. Deployments read **persisted artifacts only** — the runtime is already destroyed.
 
 ### Endpoint summary
 
@@ -131,17 +129,15 @@ Returns `201` with a `pending` deployment; poll `GET /deployments/:id` until `su
 | `GET /preview/:deploymentId/*` | Public static preview for local deployments |
 | `GET /ui` | Web console (single-page, zero build step) |
 
-Every error is a structured envelope — never a bare 500:
+Every error is a structured envelope — never a bare 500 (full code list in [api-design.md](docs/design/api-design.md)):
 
 ```json
 { "error": { "code": "RUN_NOT_FOUND", "message": "…", "details": { } } }
 ```
 
-Codes include `VALIDATION_ERROR`, `MISSING_OWNER_HEADER`, `RUN_NOT_FOUND`, `DEPLOYMENT_NOT_FOUND`, `INVALID_STATE`, `IDEMPOTENCY_KEY_CONFLICT`, `PROVIDER_NOT_CONFIGURED`, `PROVIDER_ERROR`, `SECRET_NOT_FOUND`, `DEPLOY_NOT_CONFIGURED`, `DEPLOY_ERROR`, `ARTIFACT_NOT_FOUND`.
-
 ## Architecture
 
-Four layers; dependencies point downward only (full design in [`docs/design/`](docs/design/README.md), starting with [architecture.md](docs/design/architecture.md)):
+Four layers; dependencies point downward only (full design in [`docs/design/`](docs/design/README.md), starting with [architecture.md](docs/design/architecture.md); tables and migrations in [data-model.md](docs/design/data-model.md)):
 
 ```
 API (Fastify)          routes · tenancy hook · validation · error envelope
@@ -157,9 +153,7 @@ One Node process hosts both the HTTP API and an in-process worker loop — the d
 
 ### Run lifecycle
 
-The state machine (`src/core/runs/state-machine.ts`) is the sole writer of `runs.status`; every transition is an atomic compare-and-set UPDATE, so cancel vs. timeout vs. natural completion race safely and exactly one terminal state wins.
-
-The worker polls every second (plus an immediate nudge on `POST /runs`), enforces deadlines, and drives each picked-up run through the executor:
+The state machine (`src/core/runs/state-machine.ts`) is the sole writer of `runs.status`; every transition is an atomic compare-and-set UPDATE, so cancel vs. timeout vs. natural completion race safely and exactly one terminal state wins. The worker polls every second (plus an immediate nudge on `POST /runs`), enforces deadlines, and drives each picked-up run through the executor:
 
 ```
 queued → provisioning   provider.create() · git clone --depth 1 · setup commands
@@ -168,79 +162,40 @@ queued → provisioning   provider.create() · git clone --depth 1 · setup comm
 finally: collect artifacts (best-effort) → provider.destroy()   [audited]
 ```
 
-### Data model
-
-SQLite (WAL) at `<DATA_DIR>/agent-runner.db`; artifact bytes on the filesystem at `<DATA_DIR>/artifacts/<runId>/` (the DB stores metadata only). Schema in `src/storage/schema.ts`; migrations generated by drizzle-kit into `drizzle/` and applied on boot (or manually via `pnpm db:migrate`).
-
-| Table | Contents |
-| :--- | :--- |
-| `runs` | owner, source repo/ref, agent type, prompt, provider, env, secret **names**, artifact paths, timeout, status, deadline, runtime handle (JSON), base SHA, error code/message, idempotency payload hash, timestamps (incl. `artifacts_collected_at`); partial unique index on `(owner_id, idempotency_key)` |
-| `run_logs` | append-only `(run_id, seq)` log lines with stream (`stdout`/`stderr`/`system`/`agent` — the agent process's stdout, tagged for UI highlighting), pre-redacted |
-| `artifacts` | per-run file metadata (path, size, content type); unique `(run_id, path)` |
-| `deployments` | run, owner, target, artifact path, `pending/deploying/succeeded/failed`, URL, error, adapter log lines |
-| `audit_logs` | owner, actor, action, target, `success/failure` outcome, detail JSON |
+Details: [run-lifecycle.md](docs/design/run-lifecycle.md).
 
 ### Runtime provider adapters
 
-`RuntimeProvider` (`src/adapters/runtime/provider.ts`) is a pure I/O contract — no state machine, retries, or audit inside adapters:
+`RuntimeProvider` (`src/adapters/runtime/provider.ts`) is a pure I/O contract — create/start/stop/destroy/exec/upload/download/listFiles, no state machine or audit inside adapters. The `RuntimeHandle` is plain-serializable and persisted on the run, so a restarted control plane can still destroy the runtime of a run it lost.
 
-```
-name · healthCheck() · create({runId}) → RuntimeHandle · start · stop ·
-destroy (idempotent) · exec(handle, {command: string[], cwd, env, onOutput,
-signal}) · uploadFile · downloadFile · listFiles · getPreviewUrl? (optional)
-```
+- **`local`** — subprocess per exec in a per-run temp workspace, path-traversal-guarded. Isolation is workspace-level only (the credential-free demo/test path, not a security sandbox).
+- **`daytona`** — one Daytona sandbox per run, exec via the session API with streamed logs and exit-code polling, preview links via `getPreviewLink`. Why Daytona: [docs/decisions/runtime-provider-selection.md](docs/decisions/runtime-provider-selection.md).
 
-`RuntimeHandle` is plain-serializable and persisted on the run, so a restarted control plane can still destroy the runtime of a run it lost.
-
-- **`local`** — subprocess per exec in a per-run temp workspace (`$TMPDIR/agent-runner/<runId>`), path-traversal-guarded. Isolation is workspace-level only (it is the credential-free demo/test path, not a security sandbox).
-- **`daytona`** — one Daytona sandbox per run (`autoStopInterval: 0`; the executor owns the lifetime), exec via the session API with streamed logs and exit-code polling, files via the sandbox FS API, preview links via `getPreviewLink`. See [docs/decisions/runtime-provider-selection.md](docs/decisions/runtime-provider-selection.md) for why Daytona was chosen over Cloudflare Sandbox / Fly.io Machines / Modal / E2B.
-
-**Adding a provider** (Fly.io, Modal, Cloudflare Sandbox, …): implement `RuntimeProvider`, add one env-gated `registry.register(...)` line in `buildProviderRegistry` (`src/adapters/runtime/registry.ts`), and runs can select it by name via the `provider` field. Deploy targets follow the same pattern in `src/adapters/deploy/registry.ts`. Tests demonstrate the swap: the whole e2e suite runs against an in-memory `FakeProvider`, and the Daytona adapter is tested against a fully mocked SDK.
+**Adding a provider** (Fly.io, Modal, …): implement `RuntimeProvider`, add one env-gated `registry.register(...)` line, and runs can select it by name. Deploy targets follow the same pattern. Details: [adapter-interfaces.md](docs/design/adapter-interfaces.md).
 
 ### Agent commands
 
-`agentType` maps to a template in `src/config/agent-templates.ts`:
+`agentType` maps to a template `{ command, setupCommands, env }` in `src/config/agent-templates.ts`; `{{PROMPT}}` is substituted as a **discrete argv element**, never shell-interpolated. Built-in types:
 
-```ts
-{ command: string[], setupCommands: string[][], env: Record<string, string> }
-```
+- **`claude-code`** — setup installs `@anthropic-ai/claude-code` into `.agent-runner/` inside the workspace (kept out of the agent's diff and artifacts), then runs it with `--print --dangerously-skip-permissions`. Credentials come from the run's `secretRefs`, never from the template.
+- **`stub`** — credential-free demo agent: streams logs, writes `index.html` + `result.json`, exits 0.
 
-`{{PROMPT}}` is substituted as a **discrete argv element** (never shell-interpolated; no placeholder → the prompt is appended as the final argument). Built-in types:
-
-- **`claude-code`** — real wiring: setup installs `@anthropic-ai/claude-code` into `.agent-runner/claude-cli/` inside the workspace (confined there so the agent's diff and artifacts stay clean), then runs the installed `claude` binary with `--print --dangerously-skip-permissions "<prompt>"`. Credentials come from the run's `secretRefs` (e.g. `["ANTHROPIC_AUTH_TOKEN"]`), never from the template. `pnpm demo --agent claude-code` exercises it.
-- **`stub`** — credential-free demo agent (`src/agent-stub/stub-agent.mjs`, injected into the workspace only for stub runs): streams logs, writes `index.html` + `result.json`, exits 0.
-
-Only agents that run out of the box are built in. Adding `codex`, `hermes`, or any other CLI agent needs no code change — set `AGENT_TEMPLATES_JSON` (validated at startup, merged onto the built-ins; an existing key replaces that built-in):
-
-```bash
-AGENT_TEMPLATES_JSON='{"codex":{"command":[".agent-runner/codex-cli/node_modules/.bin/codex","exec","--dangerously-bypass-approvals-and-sandbox","{{PROMPT}}"],"setupCommands":[["npm","install","--prefix",".agent-runner/codex-cli","@openai/codex"]]}}'
-```
-
-The same conventions as the built-in `claude-code` template apply: install the CLI under `.agent-runner/` (via `npm --prefix`) so the workspace filter keeps the install out of the agent's diff and artifacts, and invoke the installed binary by path — a bare local `npm install` would leave it off `PATH`. `codex exec` is the CLI's non-interactive mode; `--dangerously-bypass-approvals-and-sandbox` is its analogue of `--dangerously-skip-permissions`, acceptable because the runtime is already a disposable per-run sandbox. Credentials (e.g. `OPENAI_API_KEY`) come from the run's `secretRefs`, never from the template.
-
-…or bake the CLI into a provider image via `DAYTONA_IMAGE` and skip `setupCommands` entirely (e.g. `{"hermes":{"command":["hermes","run","{{PROMPT}}"]}}`).
+Adding `codex`, `hermes`, or any other CLI agent needs no code change — set `AGENT_TEMPLATES_JSON` (merged onto the built-ins; an existing key replaces that built-in), following the same `.agent-runner/` install convention, or bake the CLI into a provider image via `DAYTONA_IMAGE` and skip `setupCommands` entirely.
 
 ## Production requirements — how each is implemented
 
-**Tenant isolation.** Every service query filters by the resolved owner; cross-tenant access to a run, its logs, its artifacts, or cancel returns the same `404` as a nonexistent id (existence is not revealed). The `X-Owner-Id` header is an explicit stand-in for real authentication — the isolation logic is real, the identity layer is not (see production gaps below).
+Full treatment in [security-and-observability.md](docs/design/security-and-observability.md) and [run-lifecycle.md](docs/design/run-lifecycle.md).
 
-**Secrets boundary.** Runs carry secret **names** only (`secretRefs`); values live solely in the control plane's environment and are resolved at execution time, injected into the agent process, and registered with a per-run redactor. Redaction happens by construction: every log line is scanned (literal match, longest-first) and rewritten to `[REDACTED]` **before** persisting, and every collected **text artifact** (anything that decodes as strict UTF-8, including `changes.patch`) goes through the same scan before its bytes are stored. Artifact collection additionally excludes secret-bearing files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `.npmrc`, `.netrc`, …) and build/VCS directories. API responses never echo secret values; a missing secret fails the run (`SECRET_NOT_FOUND`) before the agent starts. Deployment logs pass through a redactor seeded with the configured provider/deploy credentials, so a deploy CLI echoing its token never lands in the database. Known redaction limits: the scan is literal, so values shorter than `REDACTION_MIN_LENGTH`, a secret split across two log chunks, base64/otherwise-encoded reflections, and secrets embedded in binary artifacts are not caught — the primary defense remains keeping values out of stored paths entirely.
-
-**Timeout.** The control plane is the timeout authority: `deadlineAt` is set when a run leaves the queue, the worker checks deadlines every tick, CASes the run to `timed_out`, and aborts the in-flight exec; artifact collection and runtime destruction still happen.
-
-**Cancellation.** `POST /runs/:id/cancel` CASes the status to `cancelled` (with a `run.cancelled` audit entry in the same transaction), then aborts the executor's `AbortController` — SIGTERM locally, session deletion on Daytona. Cleanup runs through the executor's `finally` as usual.
-
-**Idempotency.** `Idempotency-Key` + a SHA-256 hash of the canonical request payload, enforced by a partial unique index on `(owner_id, idempotency_key)`. Replay with the same payload returns the original run (`200`); the same key with a different payload is a structured `409 IDEMPOTENCY_KEY_CONFLICT`. Insert-first, so concurrent duplicates cannot both win.
-
-**Audit log.** `run.created`, `agent.started`, `run.cancelled`, `deployment.created`, `deployment.finished` (with success/failure outcome), and `runtime.destroyed` (with success/failure outcome) are recorded — synchronously, inside the same transaction as the state change where one exists — and queryable at `GET /audit-logs`.
-
-**Persistence.** Runs, logs, artifact metadata, deployments, and audit logs are in SQLite; artifact bytes on disk. Everything survives restarts; when the control plane itself is deployed, point `DATA_DIR` at a persistent disk.
-
-**Cleanup.** Runtime destruction is owned by the run lifecycle: the executor's `finally` destroys the runtime on every terminal path exactly once (audited), and a boot-time crash-recovery sweep settles any run left in-flight by a dead process — `timed_out` when its deadline passed during the downtime, `failed` (`ORCHESTRATOR_RESTARTED`) otherwise — and best-effort-destroys its persisted runtime handle. Cleanup never touches the runtime of a healthy running run — cancel/timeout only win the status CAS and abort the signal.
-
-**Structured errors.** A global error handler maps domain errors to the `{ error: { code, message, details } }` envelope; unexpected exceptions become `INTERNAL_ERROR` with the original logged server-side only.
-
-**Bounded resources.** Per-run log volume is capped at 10 MiB (truncation is announced with a system log line); artifact collection is capped at 100 MiB, enforced before any bytes are persisted.
+- **Tenant isolation.** Every query filters by the resolved owner; cross-tenant access returns the same `404` as a nonexistent id. The `X-Owner-Id` header is a stand-in for real auth — the isolation logic is real, the identity layer is not.
+- **Secrets boundary.** Runs carry secret **names** only; values live in the control plane's environment and are resolved at execution time. Every log line and text artifact is scanned and rewritten to `[REDACTED]` **before** persisting; secret-bearing files (`.env*`, `*.pem`, …) are excluded from artifact collection; deployment logs pass through a redactor seeded with the provider/deploy credentials.
+- **Timeout.** The control plane is the timeout authority: `deadlineAt` is set when a run leaves the queue, the worker CASes expired runs to `timed_out` and aborts the in-flight exec.
+- **Cancellation.** `POST /runs/:id/cancel` CASes to `cancelled` (audited in the same transaction) and aborts the executor — SIGTERM locally, session deletion on Daytona.
+- **Idempotency.** `Idempotency-Key` + a SHA-256 hash of the canonical payload, enforced by a partial unique index. Same payload → the original run (`200`); different payload → `409 IDEMPOTENCY_KEY_CONFLICT`.
+- **Audit log.** `run.created`, `agent.started`, `run.cancelled`, `deployment.created/finished`, `runtime.destroyed` — recorded synchronously with the state change, queryable at `GET /audit-logs`.
+- **Persistence.** Runs, logs, artifacts, deployments, and audit logs survive restarts (SQLite + filesystem); point `DATA_DIR` at a persistent disk when deployed.
+- **Cleanup.** The executor's `finally` destroys the runtime on every terminal path exactly once (audited); a boot-time crash-recovery sweep settles runs left in-flight by a dead process.
+- **Structured errors.** A global error handler maps domain errors to the `{ error: { code, message, details } }` envelope; unexpected exceptions become `INTERNAL_ERROR`, logged server-side only.
+- **Bounded resources.** Per-run logs capped at 10 MiB; artifact collection capped at 100 MiB, enforced before any bytes are persisted.
 
 ## What's missing for production
 
@@ -252,10 +207,3 @@ The same conventions as the built-in `claude-code` template apply: install the C
 - **Agent CLI installs run per-run** for the `claude-code` template (an `npm install` during provisioning, confined to `.agent-runner/` and excluded from artifacts/diffs); a baked provider image (`DAYTONA_IMAGE`) would eliminate the per-run install cost.
 - **Observability** is limited to audit + logs; no metrics/tracing.
 - **No automatic pull request creation.** Run results are exposed as diffs/artifacts only; pushing a branch and opening a PR against the source repo (e.g. via the GitHub API) is left to the caller.
-
-## AI assistance
-
-**I owned the design and review; Claude Code wrote the implementation.**
-
-The architecture and every decision documented in [`docs/`](docs/) — adapter boundaries, provider/deploy-target choices, run-lifecycle semantics — are mine.
-Claude Code wrote most of the TypeScript and prose against those designs; I reviewed every change and sent work back when I found problems.
